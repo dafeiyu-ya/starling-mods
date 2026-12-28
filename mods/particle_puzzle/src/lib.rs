@@ -195,8 +195,12 @@ impl SharedState {
         let full_h = baked.full_h;
         let full_rgba = baked.full_rgba.clone();
 
-        let subtitle_track =
-            subtitles::SubtitleTrack::load(config_dir, &cfg.image_name, &cfg.music_key);
+        let subtitle_track = subtitles::SubtitleTrack::load(
+            config_dir,
+            &cfg.custom_text,
+            &cfg.image_name,
+            &cfg.music_key,
+        );
 
         let show = ActiveShow::start(
             dimension.to_owned(),
@@ -623,7 +627,7 @@ impl Hooks for ParticlePuzzleMod {
         _host: &mut dyn ClientHost,
         event: &mut RegisterClientCommandsEvent<'_>,
     ) {
-        let help = "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open";
+        let help = "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle text <字幕> | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open";
         event
             .commands
             .push(Command::new("puzzle").executes_client(move |host, _| {
@@ -923,6 +927,33 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
                 "§c[粒子拼图] 状态锁定失败".to_owned()
             }
         }
+        "text" => {
+            let new_text = words.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            if let Ok(mut guard) = SHARED.lock() {
+                let sh = &mut *guard;
+                sh.ensure_store_loaded(&dir);
+                sh.editing.config.custom_text = new_text.clone();
+                sh.editing.config.subtitles = true;
+                if !sh.editing.dimension.is_empty() {
+                    sh.save_editing(&dir);
+                }
+                let img = sh.editing.config.image_name.clone();
+                let mus = sh.editing.config.music_key.clone();
+                if let Some(show) = &mut sh.active_show {
+                    show.subtitle_track = if new_text.trim().is_empty() {
+                        subtitles::SubtitleTrack::load(&dir, "", &img, &mus)
+                    } else {
+                        subtitles::SubtitleTrack::from_custom_text(&new_text)
+                    };
+                }
+            }
+            if new_text.trim().is_empty() {
+                "§e[粒子拼图]§r 已清空自定义天空字幕（若目录有 .lrc/.txt 歌词则自动读取）。"
+                    .to_owned()
+            } else {
+                format!("§e[粒子拼图]§r 已设置夜空字幕为：「{new_text}」")
+            }
+        }
         "dissolve" => {
             request_dissolve_show(host);
             "§e[粒子拼图]§r 拼图已化作星尘消散。".to_owned()
@@ -951,6 +982,6 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             }
             "§c[粒子拼图] 无法打开设置界面".to_owned()
         }
-        _ => "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open".to_owned(),
+        _ => "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle text <字幕> | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open".to_owned(),
     }
 }

@@ -90,6 +90,68 @@ impl TiltPreset {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubtitleStyle {
+    #[default]
+    Starlight,
+    Sakura,
+    Aurora,
+    ClassicGold,
+}
+
+impl SubtitleStyle {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Starlight => Self::Sakura,
+            Self::Sakura => Self::Aurora,
+            Self::Aurora => Self::ClassicGold,
+            Self::ClassicGold => Self::Starlight,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starlight => "金紫星光",
+            Self::Sakura => "粉樱浪漫",
+            Self::Aurora => "冰蓝极光",
+            Self::ClassicGold => "暖金复古",
+        }
+    }
+
+    /// Returns `(text_rgb, outline_rgb)` in `0x00RRGGBB`.
+    pub fn colors(self) -> (u32, u32) {
+        match self {
+            Self::Starlight => (0xFF_F9E2, 0x5A_3A9E),
+            Self::Sakura => (0xFF_EBF4, 0xB8_3878),
+            Self::Aurora => (0xE4_FBFF, 0x1C_6E9C),
+            Self::ClassicGold => (0xFF_E48A, 0x7A_4410),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FinaleStyle {
+    #[default]
+    Stardust,
+    FireworkCurtain,
+}
+
+impl FinaleStyle {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Stardust => Self::FireworkCurtain,
+            Self::FireworkCurtain => Self::Stardust,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stardust => "星尘消散",
+            Self::FireworkCurtain => "烟花谢幕",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchStyle {
     #[default]
     Firework,
@@ -263,6 +325,9 @@ pub struct ProjectorConfig {
     pub tilt: TiltPreset,
     pub launch_style: LaunchStyle,
     pub brightness: BrightnessPreset,
+    pub subtitle_style: SubtitleStyle,
+    pub finale_style: FinaleStyle,
+    pub custom_text: String,
     pub shader_profile: ShaderProfile,
     pub play_mode: PlayMode,
     pub duration: DurationPreset,
@@ -290,6 +355,9 @@ impl Default for ProjectorConfig {
             tilt: TiltPreset::Slight,
             launch_style: LaunchStyle::Firework,
             brightness: BrightnessPreset::Balanced,
+            subtitle_style: SubtitleStyle::Starlight,
+            finale_style: FinaleStyle::Stardust,
+            custom_text: String::new(),
             shader_profile: ShaderProfile::Vivid,
             play_mode: PlayMode::Single,
             duration: DurationPreset::Standard,

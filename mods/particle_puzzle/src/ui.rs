@@ -1,15 +1,15 @@
-//! Ultra-clean, uncluttered SINGLE-PAGE Chinese UI for the Particle Puzzle Projector (`v0.4.0`):
-//! - ZERO tabs, ZERO tedious spatial sliders (spatial layout & jigsaw grid are auto-randomized!).
-//! - Live thumbnail preview on top-left + 4 clean, roomy rows + bottom action bar:
+//! Ultra-clean SINGLE-PAGE Chinese UI for the Particle Puzzle Projector (`v0.5.0`):
+//! - Live thumbnail preview on top-left + 5 clean, roomy rows + bottom action bar:
 //!   Row 1: [◀] 图片选择 [▶] [↻ 刷新]
-//!   Row 2: [◀] 音乐选择 [▶] [♪ 试听 / ■ 停听]  (clean toggle on & off!)
-//!   Row 3: [模式：烟花绽放 / 星盘光束]  [亮度：柔和(防过曝) / 光影适中 / 夜空明亮]
-//!   Row 4: [播放：单张停留 / 单张消散 / 相册连播]  [夜空字幕：开 / 关]  [音量：80% / 静音]
+//!   Row 2: [◀] 音乐选择 [▶] [♪ 试听 / ■ 停听]
+//!   Row 3: [夜空字幕输入框 (支持中文输入法，多句用 | 分隔，留空读 .lrc/.txt)]  [字色：金紫星光]
+//!   Row 4: [模式：烟花绽放 / 星盘光束]  [亮度：柔和(防过曝) / 光影适中 / 夜空明亮]
+//!   Row 5: [播放：单张停留 / 单张消散 / 相册连播]  [谢幕：星尘消散 / 烟花谢幕]  [音量：80%]
 
 use crate::config::{ImageEntry, MusicEntry, PlayMode, ProjectorConfig};
 use crate::renderer::PREVIEW_TEX_ID;
 use crate::{MOD_ID, SHARED};
-use mod_api::client::widgets::Button;
+use mod_api::client::widgets::{Button, TextField};
 use mod_api::{
     ClientHost, GuiBlitRegion, Identifier, ScreenInitPostEvent, ScreenRenderBackgroundEvent, Text,
     TextAlign, TextLayoutSpec,
@@ -116,15 +116,15 @@ struct PanelLayout {
 }
 
 fn compute_layout(sw: f32, sh: f32) -> PanelLayout {
-    let w = (sw - 32.0).clamp(300.0, 396.0);
-    let h = 204.0;
+    let w = (sw - 28.0).clamp(306.0, 404.0);
+    let h = 226.0;
     let x0 = ((sw - w) * 0.5).floor();
-    let y0 = ((sh - h) * 0.5).max(14.0).floor();
-    let thumb = 38.0;
+    let y0 = ((sh - h) * 0.5).max(10.0).floor();
+    let thumb = 36.0;
     let preview_rect = [x0, y0 + 2.0, thumb, thumb];
     let hdr_x = x0 + thumb + 10.0;
-    let body_y = y0 + 48.0;
-    let footer_y = y0 + 164.0;
+    let body_y = y0 + 46.0;
+    let footer_y = y0 + 186.0;
     PanelLayout {
         x0,
         y0,
@@ -144,7 +144,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
 
     let lay = compute_layout(event.screen.rect[2], event.screen.rect[3]);
     let row_h = 20.0;
-    let row_gap = 27.0;
+    let row_gap = 26.0;
 
     let (snap, previewing) = SHARED
         .lock()
@@ -263,13 +263,57 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
 
-    // ---- Row 3: Launch Mode (Firework / Beam) + Shader-Calibrated Brightness ----
+    // ---- Row 3: Direct Custom Sky Subtitle Input Box (Android IME!) + Glow Color Picker ----
     let y3 = y2 + row_gap;
+    let color_btn_w = 98.0;
+    let input_w = (lay.w - color_btn_w - 6.0).max(150.0);
+
+    event.widgets.add_text_field(
+        TextField::new([lay.x0, y3, input_w, row_h], 160)
+            .value(cfg.custom_text.clone())
+            .hint(Text::literal("输入夜空字幕（多句用 | 分隔，留空读歌词）"))
+            .on_change(move |val, host| {
+                if let Ok(mut guard) = SHARED.lock() {
+                    let sh = &mut *guard;
+                    sh.editing.config.custom_text = val.to_owned();
+                    sh.editing.config.subtitles = true;
+                    sh.save_editing(host.config_dir());
+                    let img = sh.editing.config.image_name.clone();
+                    let mus = sh.editing.config.music_key.clone();
+                    if let Some(show) = &mut sh.active_show {
+                        show.subtitle_track = crate::subtitles::SubtitleTrack::load(
+                            host.config_dir(),
+                            val,
+                            &img,
+                            &mus,
+                        );
+                    }
+                }
+            }),
+    );
+    event.widgets.add_button(Button::new(
+        [lay.x0 + input_w + 6.0, y3, color_btn_w, row_h],
+        Text::literal(format!("字色：{}", cfg.subtitle_style.label())),
+        move |state, host| {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.editing.config.subtitle_style = sh.editing.config.subtitle_style.next();
+                let style = sh.editing.config.subtitle_style;
+                if let Some(show) = &mut sh.active_show {
+                    show.subtitle_style = style;
+                }
+                sh.save_editing(host.config_dir());
+                state.message = Text::literal(format!("字色：{}", style.label()));
+            }
+        },
+    ));
+
+    // ---- Row 4: Launch Mode (Firework / Beam) + Shader-Calibrated Brightness ----
+    let y4 = y3 + row_gap;
     let half_w = ((lay.w - 8.0) * 0.5).floor();
     let rx = lay.x0 + half_w + 8.0;
 
     event.widgets.add_button(Button::new(
-        [lay.x0, y3, half_w, row_h],
+        [lay.x0, y4, half_w, row_h],
         Text::literal(format!("模式：{}", cfg.launch_style.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -281,25 +325,28 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [rx, y3, half_w, row_h],
+        [rx, y4, half_w, row_h],
         Text::literal(format!("亮度：{}", cfg.brightness.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
                 sh.editing.config.brightness = sh.editing.config.brightness.next();
-                let lbl = sh.editing.config.brightness.label();
+                let br = sh.editing.config.brightness;
+                if let Some(show) = &mut sh.active_show {
+                    show.brightness = br;
+                }
                 sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("亮度：{lbl}"));
+                state.message = Text::literal(format!("亮度：{}", br.label()));
             }
         },
     ));
 
-    // ---- Row 4: Play Mode + Sky Subtitles + Volume (3 clean equal buttons) ----
-    let y4 = y3 + row_gap;
+    // ---- Row 5: Play Mode + Finale Curtain + Volume (3 clean equal buttons) ----
+    let y5 = y4 + row_gap;
     let t_gap = 6.0;
     let t_w = ((lay.w - t_gap * 2.0) / 3.0).floor();
 
     event.widgets.add_button(Button::new(
-        [lay.x0, y4, t_w, row_h],
+        [lay.x0, y5, t_w, row_h],
         Text::literal(format!("播放：{}", play_mode_label(&cfg))),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -311,23 +358,22 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + t_w + t_gap, y4, t_w, row_h],
-        Text::literal(format!(
-            "夜空字幕：{}",
-            if cfg.subtitles { "开" } else { "关" }
-        )),
+        [lay.x0 + t_w + t_gap, y5, t_w, row_h],
+        Text::literal(format!("谢幕：{}", cfg.finale_style.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.subtitles = !sh.editing.config.subtitles;
-                let on = sh.editing.config.subtitles;
+                sh.editing.config.finale_style = sh.editing.config.finale_style.next();
+                let fin = sh.editing.config.finale_style;
+                if let Some(show) = &mut sh.active_show {
+                    show.finale_style = fin;
+                }
                 sh.save_editing(host.config_dir());
-                state.message =
-                    Text::literal(format!("夜空字幕：{}", if on { "开" } else { "关" }));
+                state.message = Text::literal(format!("谢幕：{}", fin.label()));
             }
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + (t_w + t_gap) * 2.0, y4, t_w, row_h],
+        [lay.x0 + (t_w + t_gap) * 2.0, y5, t_w, row_h],
         Text::literal(format!("音量：{}", cfg.volume_label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -375,7 +421,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     ));
     event.widgets.add_button(Button::new(
         [lay.x0 + trigger_w + 4.0, lay.footer_y, act_w, row_h],
-        Text::literal("✦ 消散"),
+        Text::literal("✦ 谢幕"),
         move |_, host| {
             crate::request_dissolve_show(host);
             host.close_screen();
@@ -439,7 +485,7 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
         .fill([lay.x0, lay.body_y - 5.0, lay.w, 1.0], 0x44A0_90FF);
     event
         .draw
-        .fill([lay.x0, lay.footer_y - 7.0, lay.w, 1.0], 0x44A0_90FF);
+        .fill([lay.x0, lay.footer_y - 6.0, lay.w, 1.0], 0x44A0_90FF);
 
     // Thumbnail frame on top-left
     let p = lay.preview_rect;
@@ -453,13 +499,14 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
         let title = "粒子拼图投影仪".to_owned();
         let sub = if sh.editing.status_line.is_empty() {
             format!(
-                "目录：{}/  ·  空间位置与拼图块数每次演出自动随机",
+                "目录：{}/  ·  空间位置与块数每次演出自动随机",
                 sh.editing.folder_hint
             )
         } else {
             sh.editing.status_line.clone()
         };
-        let footer = "潜行右键可贴按钮或接红石触发 · 开启光影会自动校正防过曝".to_owned();
+        let footer =
+            "潜行右键贴按钮或接红石触发 · 可用 /puzzle text <文字> 实时修改天空字幕".to_owned();
         (title, sub, footer, sh.editing.preview_ready)
     } else {
         (
@@ -486,7 +533,7 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
         let hdr_w = lay.w - lay.preview_rect[2] - 12.0;
         canvas.text_with_word_wrap(
             &Text::literal(&title),
-            [lay.hdr_x, lay.y0 + 4.0],
+            [lay.hdr_x, lay.y0 + 3.0],
             TextLayoutSpec {
                 max_width: hdr_w,
                 align: TextAlign::Left,
@@ -497,7 +544,7 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
         )?;
         canvas.text_with_word_wrap(
             &Text::literal(&subtitle),
-            [lay.hdr_x, lay.y0 + 20.0],
+            [lay.hdr_x, lay.y0 + 19.0],
             TextLayoutSpec {
                 max_width: hdr_w,
                 align: TextAlign::Left,
@@ -508,11 +555,11 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
         )?;
         canvas.text_with_word_wrap(
             &Text::literal(&footer),
-            [lay.x0, lay.footer_y + 24.0],
+            [lay.x0, lay.footer_y + 23.0],
             TextLayoutSpec {
                 max_width: lay.w,
                 align: TextAlign::Left,
-                scale: 0.72,
+                scale: 0.70,
             },
             0xFF9E_AACF,
             false,

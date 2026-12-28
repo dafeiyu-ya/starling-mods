@@ -653,18 +653,23 @@ impl RenderState {
             let _ = draw.quads(&self.fallback_quads);
         }
 
-        // 3. Glowing 3D floating sky subtitle / synchronized LRC lyric underneath the sky canvas!
+        // 3. Glowing 3D floating sky subtitle / custom text / LRC lyric (auto-scaled to canvas width!)
         if let Some((line, alpha)) = show.active_subtitle() {
             let text = Text::literal(line);
-            let width_px = draw.text_width(&text);
+            let width_px = draw.text_width(&text).max(1.0);
+            let total_w = show.cell_w * f32::from(show.puzzle.cols);
             let total_h = show.cell_h * f32::from(show.puzzle.rows);
-            let sub_offset_down = total_h * 0.5 + (total_h * 0.14).clamp(1.2, 3.0);
+            let breath = show.canvas_breath_offset();
+            let sub_offset_down = total_h * 0.5 + (total_h * 0.14).clamp(1.2, 2.8);
             let origin = [
                 show.canvas_center[0] - f64::from(show.up_axis[0] * sub_offset_down),
-                show.canvas_center[1] - f64::from(show.up_axis[1] * sub_offset_down),
+                show.canvas_center[1] - f64::from(show.up_axis[1] * sub_offset_down)
+                    + f64::from(breath),
                 show.canvas_center[2] - f64::from(show.up_axis[2] * sub_offset_down),
             ];
-            let scale = (show.cell_w * 0.036).clamp(0.08, 0.24);
+            let ideal_scale = (show.cell_w * 0.040).clamp(0.09, 0.24);
+            let max_world_w = (total_w * 0.94).max(4.0);
+            let scale = ideal_scale.min(max_world_w / width_px).max(0.042);
             let r = show.right_axis;
             let u = show.up_axis;
             let f = show.forward_axis;
@@ -684,12 +689,13 @@ impl RenderState {
             ];
             let a8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
             if a8 > 8 {
-                let outline_a = ((a8 * 190) / 255).max(16);
+                let (text_rgb, outline_rgb) = show.subtitle_style.colors();
+                let outline_a = ((a8 * 195) / 255).max(16);
                 let opts = WorldTextOptions::default()
                     .with_at([-width_px * 0.5, 0.0])
-                    .with_color((a8 << 24) | 0xFF_F9E2)
+                    .with_color((a8 << 24) | text_rgb)
                     .with_glowing()
-                    .with_outline((outline_a << 24) | 0x5A_3A9E);
+                    .with_outline((outline_a << 24) | outline_rgb);
                 let _ = draw.text(origin, pose, &text, opts);
             }
         }

@@ -1,8 +1,8 @@
-//! Glowing night-sky subtitle & LRC synchronized lyric engine.
-//! Supports:
-//! - Standard `.lrc` timestamped lyric files (`[mm:ss.xx] Line text`, multiple tags per line)
-//! - Plain `.txt` line-by-line captions (auto-paced every 3.6 seconds)
-//! - Built-in poetic fallback caption when subtitles are enabled and no custom file is present.
+//! Glowing night-sky subtitle & LRC synchronized lyric engine (`v0.5.0`):
+//! Priority order:
+//! 1. In-UI `custom_text` typed directly by the player (supports multi-line rotation via `|` or `｜`)
+//! 2. Matching `.lrc` timestamped lyrics or `.txt` captions in `Starling/puzzles/` or `music/`
+//! 3. Clean empty track (no forced hardcoded text when player leaves it blank!)
 
 use crate::config::{music_directories, puzzle_directories};
 use std::path::{Path, PathBuf};
@@ -17,12 +17,18 @@ pub struct SubtitleCue {
 #[derive(Clone, Debug, Default)]
 pub struct SubtitleTrack {
     cues: Vec<SubtitleCue>,
+    /// True when built from multi-line custom text that should loop smoothly during long showcases.
+    loop_duration: Option<f32>,
 }
 
 impl SubtitleTrack {
-    /// Load matching `.lrc` or `.txt` for `(image_name, music_key)`, falling back to `lyrics.lrc` /
-    /// `subtitles.txt` or a poetic default caption.
-    pub fn load(config_dir: &Path, image_name: &str, music_key: &str) -> Self {
+    /// Load subtitle cues from explicit `custom_text` first, then matching `.lrc`/`.txt` files.
+    /// Returns an empty track (no forced hardcoded text) when neither is set.
+    pub fn load(config_dir: &Path, custom_text: &str, image_name: &str, music_key: &str) -> Self {
+        let custom = parse_custom_text(custom_text);
+        if !custom.cues.is_empty() {
+            return custom;
+        }
         if let Some(path) = find_subtitle_file(config_dir, image_name, music_key)
             && let Ok(content) = std::fs::read_to_string(&path)
         {
@@ -39,39 +45,68 @@ impl SubtitleTrack {
                 return parsed;
             }
         }
-        // Built-in starry caption so players immediately see the glowing sky text feature.
-        Self {
-            cues: vec![
-                SubtitleCue {
-                    start_sec: 0.6,
-                    end_sec: 7.5,
-                    text: "“星光升空，碎片正为你汇聚”".to_owned(),
-                },
-                SubtitleCue {
-                    start_sec: 8.0,
-                    end_sec: 16.5,
-                    text: "“每一块微光，终将拼成完整画卷”".to_owned(),
-                },
-                SubtitleCue {
-                    start_sec: 17.0,
-                    end_sec: 120.0,
-                    text: "“愿这一片夜空，为你常亮”".to_owned(),
-                },
-            ],
-        }
+        Self::default()
+    }
+
+    pub fn from_custom_text(custom_text: &str) -> Self {
+        parse_custom_text(custom_text)
     }
 
     /// Return the active `(line, fade_alpha)` at `elapsed` seconds.
     pub fn active_at(&self, elapsed: f32) -> Option<(&str, f32)> {
+        if self.cues.is_empty() {
+            return None;
+        }
+        let t = match self.loop_duration {
+            Some(period) if period > 0.1 && elapsed >= 0.4 => 0.4 + ((elapsed - 0.4) % period),
+            _ => elapsed,
+        };
         let cue = self
             .cues
             .iter()
             .rev()
-            .find(|c| elapsed >= c.start_sec && elapsed <= c.end_sec)?;
-        let fade_in = ((elapsed - cue.start_sec) / 0.45).clamp(0.0, 1.0);
-        let fade_out = ((cue.end_sec - elapsed) / 0.45).clamp(0.0, 1.0);
+            .find(|c| t >= c.start_sec && t <= c.end_sec)?;
+        let fade_in = ((t - cue.start_sec) / 0.45).clamp(0.0, 1.0);
+        let fade_out = ((cue.end_sec - t) / 0.45).clamp(0.0, 1.0);
         let alpha = fade_in.min(fade_out);
         (alpha > 0.02).then_some((cue.text.as_str(), alpha))
+    }
+}
+
+fn parse_custom_text(raw: &str) -> SubtitleTrack {
+    let lines: Vec<String> = raw
+        .split(['|', '｜', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return SubtitleTrack::default();
+    }
+    if lines.len() == 1 {
+        return SubtitleTrack {
+            cues: vec![SubtitleCue {
+                start_sec: 0.4,
+                end_sec: 86_400.0,
+                text: lines[0].clone(),
+            }],
+            loop_duration: None,
+        };
+    }
+    let mut cues = Vec::with_capacity(lines.len());
+    let mut t = 0.4_f32;
+    for text in lines {
+        let dur = 4.2_f32;
+        cues.push(SubtitleCue {
+            start_sec: t,
+            end_sec: t + dur,
+            text,
+        });
+        t += dur + 0.3;
+    }
+    SubtitleTrack {
+        cues,
+        loop_duration: Some((t - 0.4).max(1.0)),
     }
 }
 
@@ -141,7 +176,10 @@ fn parse_lrc(content: &str) -> SubtitleTrack {
             text: stamped[i].1.clone(),
         });
     }
-    SubtitleTrack { cues }
+    SubtitleTrack {
+        cues,
+        loop_duration: None,
+    }
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f32> {
@@ -162,21 +200,32 @@ fn parse_plain_txt(content: &str) -> SubtitleTrack {
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
-    let mut cues = Vec::with_capacity(lines.len());
-    let mut t = 0.8_f32;
-    for (idx, text) in lines.into_iter().enumerate() {
-        let dur = 3.8_f32;
-        let end = if idx == cues.capacity().saturating_sub(1) {
-            t + 25.0
-        } else {
-            t + dur
+    if lines.is_empty() {
+        return SubtitleTrack::default();
+    }
+    if lines.len() == 1 {
+        return SubtitleTrack {
+            cues: vec![SubtitleCue {
+                start_sec: 0.5,
+                end_sec: 86_400.0,
+                text: lines[0].clone(),
+            }],
+            loop_duration: None,
         };
+    }
+    let mut cues = Vec::with_capacity(lines.len());
+    let mut t = 0.6_f32;
+    for text in lines {
+        let dur = 4.0_f32;
         cues.push(SubtitleCue {
             start_sec: t,
-            end_sec: end,
+            end_sec: t + dur,
             text,
         });
         t += dur + 0.35;
     }
-    SubtitleTrack { cues }
+    SubtitleTrack {
+        cues,
+        loop_duration: Some((t - 0.6).max(1.0)),
+    }
 }

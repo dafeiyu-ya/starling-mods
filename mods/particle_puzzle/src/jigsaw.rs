@@ -392,22 +392,60 @@ pub fn bake_puzzle(
         }
     }
 
-    // Also bake a crisp seamless full-picture texture (<= 640px max side) so completed pieces
-    // can smoothly cross-fade their interior seams away into one unified luminous artwork.
+    // Also bake a crisp seamless full-picture texture (<= 640px max side) with delicate rounded
+    // feathered corners and a whisper-soft pearl-gold starlight border so the completed canvas
+    // looks like a magical floating celestial artwork instead of a sharp cardboard rectangle!
     let full_scale = (640.0 / src_w.max(src_h).max(1) as f32).min(1.0);
     let full_w = ((src_w as f32 * full_scale).round() as u32).clamp(16, 640);
     let full_h = ((src_h as f32 * full_scale).round() as u32).clamp(16, 640);
     let mut full_rgba = vec![0u8; (full_w * full_h * 4) as usize];
+    let min_side = full_w.min(full_h) as f32;
+    let half_w_norm = full_w as f32 / min_side;
+    let half_h_norm = full_h as f32 / min_side;
+    let corner_r = 0.068_f32;
+    let edge_feather = 0.026_f32;
+    let box_hx = (half_w_norm - corner_r).max(0.01);
+    let box_hy = (half_h_norm - corner_r).max(0.01);
+
     for fy in 0..full_h {
         for fx in 0..full_w {
             let u = (fx as f32 + 0.5) / full_w as f32;
             let v = (fy as f32 + 0.5) / full_h as f32;
-            let c = sample_bilinear(src_rgba, src_w, src_h, u, v);
+            let mut c = sample_bilinear(src_rgba, src_w, src_h, u, v);
+
+            // Aspect-uniform rounded-rectangle SDF (negative = inside, positive = outside)
+            let px = (u * 2.0 - 1.0) * half_w_norm;
+            let py = (v * 2.0 - 1.0) * half_h_norm;
+            let qx = px.abs() - box_hx;
+            let qy = py.abs() - box_hy;
+            let out_d = qx.max(0.0).hypot(qy.max(0.0));
+            let in_d = qx.max(qy).min(0.0);
+            let sdf = out_d + in_d - corner_r;
+
+            let mask = ((-sdf) / edge_feather).clamp(0.0, 1.0);
+            let smooth_mask = mask * mask * (3.0 - 2.0 * mask);
+            if smooth_mask <= 0.004 {
+                continue;
+            }
+            // Whisper-soft pearl-gold starlight inner rim framing the artwork
+            let dist_in = (-sdf).max(0.0);
+            let rim = if glow_border && dist_in > 0.004 && dist_in < 0.042 {
+                let t = ((dist_in - 0.020) / 0.018).abs();
+                (1.0 - t).clamp(0.0, 1.0).powi(2) * 0.34
+            } else {
+                0.0
+            };
+            if rim > 0.0 {
+                c[0] = (c[0] + rim * (1.0 - c[0])).min(1.0);
+                c[1] = (c[1] + rim * (0.95 - c[1])).min(1.0);
+                c[2] = (c[2] + rim * (0.82 - c[2])).min(1.0);
+            }
+
             let dst = ((fy * full_w + fx) * 4) as usize;
             full_rgba[dst] = (c[0] * 255.0).round() as u8;
             full_rgba[dst + 1] = (c[1] * 255.0).round() as u8;
             full_rgba[dst + 2] = (c[2] * 255.0).round() as u8;
-            full_rgba[dst + 3] = (c[3] * 255.0).round() as u8;
+            full_rgba[dst + 3] = (c[3] * smooth_mask * 255.0).round() as u8;
         }
     }
 

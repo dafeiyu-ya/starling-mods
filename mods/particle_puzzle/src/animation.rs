@@ -13,7 +13,9 @@
 //!   crisp & solid at the climax (`t = 0.80..1.00`) as the particles fuse right into the artwork!
 
 use crate::audio::AudioCue;
-use crate::config::{BrightnessPreset, LaunchStyle, PlayMode, ProjectorConfig};
+use crate::config::{
+    BrightnessPreset, FinaleStyle, LaunchStyle, PlayMode, ProjectorConfig, SubtitleStyle,
+};
 use crate::jigsaw::{BakedPuzzle, PIECE_PAD};
 use crate::subtitles::SubtitleTrack;
 
@@ -147,6 +149,8 @@ pub struct ActiveShow {
     pub puzzle: BakedPuzzle,
     pub launch_style: LaunchStyle,
     pub brightness: BrightnessPreset,
+    pub subtitle_style: SubtitleStyle,
+    pub finale_style: FinaleStyle,
     pub play_mode: PlayMode,
     pub fireworks: bool,
     pub auto_dissolve: bool,
@@ -163,9 +167,11 @@ pub struct ActiveShow {
     pub particles: Vec<LiveParticle>,
     rng: u64,
     launched_cue: bool,
+    dissolve_cued: bool,
     slideshow_dispatched: bool,
     firework_cooldown: f32,
     lantern_cooldown: f32,
+    frame_mote_accum: f32,
     waterfall_accum: f32,
     beam_accum: f32,
     snapped_count: usize,
@@ -406,6 +412,8 @@ impl ActiveShow {
             puzzle,
             launch_style: cfg.launch_style,
             brightness: cfg.brightness,
+            subtitle_style: cfg.subtitle_style,
+            finale_style: cfg.finale_style,
             play_mode: cfg.play_mode,
             fireworks: cfg.fireworks,
             auto_dissolve: cfg.auto_dissolve,
@@ -422,9 +430,11 @@ impl ActiveShow {
             particles: Vec::with_capacity(1800),
             rng,
             launched_cue: false,
+            dissolve_cued: false,
             slideshow_dispatched: false,
             firework_cooldown: 2.2,
             lantern_cooldown: 0.65,
+            frame_mote_accum: 0.0,
             waterfall_accum: 0.0,
             beam_accum: 0.0,
             snapped_count: 0,
@@ -454,6 +464,17 @@ impl ActiveShow {
         ease_in_out_cubic((since / 1.35).clamp(0.0, 1.0))
     }
 
+    /// Smooth, weightless vertical breathing offset for the completed floating canvas & subtitle.
+    pub fn canvas_breath_offset(&self) -> f32 {
+        if self.phase != ShowPhase::Completed {
+            return 0.0;
+        }
+        let since = (self.elapsed - self.completed_at).max(0.0);
+        let ramp = (since / 1.6).clamp(0.0, 1.0);
+        let smooth = ramp * ramp * (3.0 - 2.0 * ramp);
+        (since * 1.15).sin() * 0.28 * smooth
+    }
+
     pub fn full_canvas_pose(&self) -> Option<FullCanvasPose> {
         let mut alpha = self.seamless_blend();
         if self.phase == ShowPhase::Dissolving {
@@ -467,8 +488,13 @@ impl ActiveShow {
         if alpha <= 0.01 {
             return None;
         }
+        let breath = self.canvas_breath_offset();
         Some(FullCanvasPose {
-            center: self.canvas_center,
+            center: [
+                self.canvas_center[0],
+                self.canvas_center[1] + f64::from(breath),
+                self.canvas_center[2],
+            ],
             right_axis: self.right_axis,
             up_axis: self.up_axis,
             half_w: self.cell_w * f32::from(self.puzzle.cols) * 0.5,
@@ -483,6 +509,7 @@ impl ActiveShow {
         }
         self.phase = ShowPhase::Dissolving;
         self.dissolve_start = self.elapsed;
+        let is_curtain = self.finale_style == FinaleStyle::FireworkCurtain;
 
         let poses = self.piece_poses_raw(1.0);
         for pose in poses {
@@ -496,24 +523,61 @@ impl ActiveShow {
                 let px = pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
                 let py = pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
                 let pz = pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
-                let spread_x = (next_f32(&mut self.rng) - 0.5) * 4.2;
-                let spread_y = 0.6 + next_f32(&mut self.rng) * 3.0;
-                let spread_z = (next_f32(&mut self.rng) - 0.5) * 4.2;
-                self.particles.push(LiveParticle {
-                    pos: [px, py, pz],
-                    vel: [spread_x, spread_y, spread_z],
-                    gravity: -0.75,
-                    drag: 0.968,
-                    age: 0.0,
-                    max_age: 2.2 + next_f32(&mut self.rng) * 2.2,
-                    size: (self.cell_w * 0.022).clamp(0.05, 0.115),
-                    rgb: sample.rgb,
-                    kind: if idx % 6 == 0 {
-                        ParticleKind::StarSpark
-                    } else {
-                        ParticleKind::Spark
-                    },
-                });
+
+                if is_curtain {
+                    let dx = (px - self.canvas_center[0]) as f32;
+                    let dy = (py - self.canvas_center[1]) as f32;
+                    let dz = (pz - self.canvas_center[2]) as f32;
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.4);
+                    let spd = 3.2 + next_f32(&mut self.rng) * 4.4;
+                    let is_streak = idx % 3 != 0;
+                    self.particles.push(LiveParticle {
+                        pos: [px, py, pz],
+                        vel: [
+                            (dx / dist) * spd + (next_f32(&mut self.rng) - 0.5) * 2.2,
+                            (dy / dist) * spd + 1.4 + next_f32(&mut self.rng) * 2.4,
+                            (dz / dist) * spd + (next_f32(&mut self.rng) - 0.5) * 2.2,
+                        ],
+                        gravity: -2.1,
+                        drag: 0.948,
+                        age: 0.0,
+                        max_age: 1.8 + next_f32(&mut self.rng) * 1.4,
+                        size: if is_streak { 0.088 } else { 0.14 },
+                        rgb: if idx % 7 == 0 { 0xFF_F7C8 } else { sample.rgb },
+                        kind: if is_streak {
+                            ParticleKind::FireworkStreak
+                        } else {
+                            ParticleKind::StarSpark
+                        },
+                    });
+                } else {
+                    let spread_x = (next_f32(&mut self.rng) - 0.5) * 4.2;
+                    let spread_y = 0.6 + next_f32(&mut self.rng) * 3.0;
+                    let spread_z = (next_f32(&mut self.rng) - 0.5) * 4.2;
+                    self.particles.push(LiveParticle {
+                        pos: [px, py, pz],
+                        vel: [spread_x, spread_y, spread_z],
+                        gravity: -0.75,
+                        drag: 0.968,
+                        age: 0.0,
+                        max_age: 2.2 + next_f32(&mut self.rng) * 2.2,
+                        size: (self.cell_w * 0.022).clamp(0.05, 0.115),
+                        rgb: sample.rgb,
+                        kind: if idx % 6 == 0 {
+                            ParticleKind::StarSpark
+                        } else {
+                            ParticleKind::Spark
+                        },
+                    });
+                }
+            }
+        }
+
+        if is_curtain {
+            for _ in 0..8 {
+                if self.particles.len() < MAX_PARTICLES {
+                    self.spawn_lantern(false);
+                }
             }
         }
     }
@@ -529,6 +593,15 @@ impl ActiveShow {
             self.launched_cue = true;
             if self.sound_effects && self.launch_style == LaunchStyle::Beam {
                 cues.push(AudioCue::LaunchBeam(self.origin));
+            }
+        }
+        if self.phase == ShowPhase::Dissolving
+            && self.finale_style == FinaleStyle::FireworkCurtain
+            && !self.dissolve_cued
+        {
+            self.dissolve_cued = true;
+            if self.sound_effects {
+                cues.push(AudioCue::FireworkBlast(self.canvas_center));
             }
         }
 
@@ -761,8 +834,20 @@ impl ActiveShow {
         }
 
         for (pos, tint) in burst_flashes {
-            // Crisp central starburst ring on firework detonation or beam arrival
-            self.spawn_ring_burst(pos, tint, if is_firework { 24 } else { 14 }, 3.4);
+            if is_firework {
+                self.spawn_shockwave_ring(pos, tint);
+                self.spawn_ring_burst(pos, tint, 18, 3.0);
+            } else {
+                self.spawn_ring_burst(pos, tint, 14, 3.0);
+            }
+        }
+
+        if self.phase == ShowPhase::Completed {
+            self.frame_mote_accum += dt;
+            if self.frame_mote_accum >= 0.095 && self.particles.len() < MAX_PARTICLES {
+                self.frame_mote_accum = 0.0;
+                self.spawn_frame_border_mote();
+            }
         }
 
         for (pos, accent) in snap_events {
@@ -869,6 +954,76 @@ impl ActiveShow {
             advance_slideshow,
             cues,
         }
+    }
+
+    fn spawn_shockwave_ring(&mut self, center: [f64; 3], tint_rgb: u32) {
+        if self.particles.len() > MAX_PARTICLES - 30 {
+            return;
+        }
+        let ring_n = 20usize;
+        for k in 0..ring_n {
+            let ang = (k as f32 / ring_n as f32) * std::f32::consts::TAU;
+            let (sa, ca) = ang.sin_cos();
+            let spd = 4.6 + next_f32(&mut self.rng) * 0.7;
+            let vx = (self.right_axis[0] * ca + self.up_axis[0] * sa) * spd;
+            let vy = (self.right_axis[1] * ca + self.up_axis[1] * sa) * spd;
+            let vz = (self.right_axis[2] * ca + self.up_axis[2] * sa) * spd;
+            self.particles.push(LiveParticle {
+                pos: center,
+                vel: [vx, vy, vz],
+                gravity: -0.25,
+                drag: 0.915,
+                age: 0.0,
+                max_age: 0.52 + next_f32(&mut self.rng) * 0.22,
+                size: 0.095,
+                rgb: if k % 2 == 0 { 0xFF_FAE0 } else { tint_rgb },
+                kind: if k % 4 == 0 {
+                    ParticleKind::StarSpark
+                } else {
+                    ParticleKind::Spark
+                },
+            });
+        }
+    }
+
+    fn spawn_frame_border_mote(&mut self) {
+        let half_w = self.cell_w * f32::from(self.puzzle.cols) * 0.5;
+        let half_h = self.cell_h * f32::from(self.puzzle.rows) * 0.5;
+        let breath = self.canvas_breath_offset();
+        let edge = (next_u32(&mut self.rng) as usize) % 4;
+        let t = next_f32(&mut self.rng) * 2.0 - 1.0;
+        let (lr, lu, tr, tu) = match edge {
+            0 => (t * half_w, half_h, 0.55, 0.12),
+            1 => (t * half_w, -half_h, -0.55, -0.08),
+            2 => (-half_w, t * half_h, -0.10, 0.50),
+            _ => (half_w, t * half_h, 0.10, -0.45),
+        };
+        let pos = [
+            self.canvas_center[0] + f64::from(self.right_axis[0] * lr + self.up_axis[0] * lu),
+            self.canvas_center[1]
+                + f64::from(self.right_axis[1] * lr + self.up_axis[1] * lu + breath),
+            self.canvas_center[2] + f64::from(self.right_axis[2] * lr + self.up_axis[2] * lu),
+        ];
+        let is_star = next_f32(&mut self.rng) < 0.42;
+        self.particles.push(LiveParticle {
+            pos,
+            vel: [
+                self.right_axis[0] * tr + self.up_axis[0] * tu,
+                self.right_axis[1] * tr + self.up_axis[1] * tu + 0.12,
+                self.right_axis[2] * tr + self.up_axis[2] * tu,
+            ],
+            gravity: 0.0,
+            drag: 0.985,
+            age: 0.0,
+            max_age: 1.5 + next_f32(&mut self.rng) * 1.1,
+            size: if is_star { 0.115 } else { 0.07 },
+            rgb: if is_star { 0xFF_F4C4 } else { 0xD8_C4FF },
+            kind: if is_star {
+                ParticleKind::StarSpark
+            } else {
+                ParticleKind::Spark
+            },
+        });
     }
 
     fn spawn_ring_burst(&mut self, center: [f64; 3], accent_rgb: u32, count: usize, max_spd: f32) {
@@ -1135,6 +1290,9 @@ impl ActiveShow {
                 self.cell_w,
                 self.cell_h,
             );
+            if self.phase == ShowPhase::Completed {
+                pose.center[1] += f64::from(self.canvas_breath_offset());
+            }
             pose.alpha *= global_alpha;
             if pose.alpha > 0.01 {
                 out.push(pose);
@@ -1187,16 +1345,13 @@ impl ActiveShow {
             }
 
             if is_firework {
-                // Phase 1 (0.00..0.32): spherical firework explosion outward from `burst_pos`
-                // Phase 2 (0.32..0.88): exploded firework sparks arc magnetically into exact pixels!
-                // Phase 3 (0.88..1.00): locked pixel cloud fuses into the solidified jigsaw piece!
-                let explode_t = (raw_t / 0.32).clamp(0.0, 1.0);
+                let explode_t = (raw_t / 0.34).clamp(0.0, 1.0);
                 let bloom = ease_out_cubic(explode_t);
-                let gather_t = ((raw_t - 0.30) / 0.58).clamp(0.0, 1.0);
+                let gather_t = ((raw_t - 0.34) / 0.54).clamp(0.0, 1.0);
                 let gather = ease_in_out_cubic(gather_t);
-                let swirl = (1.0 - gather) * gather_t * 2.2;
+                let swirl = (1.0 - gather) * gather_t * 2.4;
                 let (sin_s, cos_s) = swirl.sin_cos();
-                let color_t = ((raw_t - 0.22) / 0.42).clamp(0.0, 1.0);
+                let color_t = ((raw_t - 0.24) / 0.40).clamp(0.0, 1.0);
 
                 for (idx, (sample, burst_vec)) in
                     piece.samples.iter().zip(&tr.particle_seeds).enumerate()
