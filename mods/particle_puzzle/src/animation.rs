@@ -343,12 +343,7 @@ impl ActiveShow {
         if !self.subtitles_enabled || self.phase == ShowPhase::Dissolving {
             return None;
         }
-        let clock = if self.subtitle_track.is_timed {
-            self.music_clock
-        } else {
-            self.elapsed
-        };
-        self.subtitle_track.active_at(clock)
+        self.subtitle_track.active_at(self.music_clock)
     }
 
     pub fn seamless_blend(&self) -> f32 {
@@ -433,7 +428,7 @@ impl ActiveShow {
         if !self.launched_cue {
             self.launched_cue = true;
             if self.sound_effects {
-                cues.push(AudioCue::ShowLaunch(self.origin));
+                cues.push(AudioCue::LaunchBeam(self.origin));
             }
         }
 
