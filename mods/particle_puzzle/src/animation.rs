@@ -1,20 +1,22 @@
-//! Five-stage cinematic two-tier sky jigsaw animation (`v0.3.0`):
-//! 0) Directed Launch: sharp violet-gold laser beams & high-speed starlight packets fire straight
-//!    from the 3D projector lens to each piece's sky staging position.
-//! 1) Particle Sketching: beam scan point sweeps around each piece while fine dual-layer stardust
-//!    condenses into luminous interlocking jigsaw pieces with golden waterfalls underneath.
-//! 2A) Sub-Cluster Assembly: neighboring pieces lock together in mid-air into 2–3 large pre-assembled
-//!    jigsaw clusters that hover and gently rotate at staggered depths!
-//! 2B) Grand Finale Merge: those large interlocked clusters sweep together and snap seamlessly into
-//!    the complete sky artwork!
-//! 3) Showcase & Slideshow: optional seamless seam fade-out, shader HDR/Bloom glow, glowing 3D
-//!    subtitles/LRC lyrics, rising weeping-willow fireworks, warm Kongming lanterns, and automatic
-//!    slideshow progression or stardust dissolve.
+//! Fluid, continuous piece-by-piece sky jigsaw animation (`v0.3.1`):
+//! 0) Directed Optical Launch: silky laser beams & fine light comets fire directly from the ground
+//!    projector lens to each piece's floating staging position in a smooth flowing wave.
+//! 1) Fine Stardust Sketching: beam scan point sweeps gracefully across each piece while delicate
+//!    circular stardust orbs & 4-point star sparkles spiral inward to condense the jigsaw piece,
+//!    trailing slender golden starlight waterfalls below.
+//! 2) Continuous Piece-by-Piece Glide: after a brief 3D hover beat, each piece glides along a
+//!    smooth S-curve arc straight into its final canvas slot—one right after another like flowing
+//!    light, with zero jarring big-chunk breaks!
+//! 3) Showcase & Slideshow: seamless seam fade-out, shader-calibrated clear colors, glowing 3D
+//!    sky subtitles/LRC lyrics, silky weeping-willow fireworks, warm rounded Kongming lanterns,
+//!    and slideshow progression or stardust dissolve.
 
 use crate::audio::AudioCue;
 use crate::config::{PlayMode, ProjectorConfig, ShaderProfile};
 use crate::jigsaw::{BakedPuzzle, PIECE_PAD};
 use crate::subtitles::SubtitleTrack;
+
+const MAX_PARTICLES: usize = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShowPhase {
@@ -32,51 +34,38 @@ pub struct DirectedBeam {
 }
 
 #[derive(Clone, Debug)]
-struct ClusterTrack {
-    /// Center of this sub-cluster in grid coordinates `(right, up)` relative to the final canvas.
-    local_center_right: f32,
-    local_center_up: f32,
-    /// Mid-air hover position where this cluster assembles before merging into the final picture.
-    hover_pos: [f64; 3],
-    /// Mid-air 3D tilt `(pitch, yaw, roll)` of the whole assembled sub-cluster!
-    hover_rot: [f32; 3],
-    /// Timing window for this big cluster flying into the final unified picture.
-    t_merge_start: f32,
-    t_merge_end: f32,
-    merged_burst: bool,
-    accent_rgb: u32,
-}
-
-#[derive(Clone, Debug)]
 struct PieceTrack {
     piece_idx: usize,
-    cluster_idx: usize,
     target_right: f32,
     target_up: f32,
-    /// Offset from its parent cluster's center so the whole cluster moves as one rigid interlocked block!
-    cluster_rel_right: f32,
-    cluster_rel_up: f32,
     stage_pos: [f64; 3],
     stage_rot: [f32; 3],
     t_beam_start: f32,
     t_gather_start: f32,
     t_gather_end: f32,
-    /// Stage 2A: individual piece flies into its parent sub-cluster.
-    t_sub_start: f32,
-    t_sub_end: f32,
+    t_fly_start: f32,
+    t_fly_end: f32,
     beam_burst: bool,
-    sub_snapped: bool,
+    snapped: bool,
     beam_arc: [f32; 3],
     particle_seeds: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParticleKind {
+    /// Silky circular glowing stardust orb.
     Spark,
+    /// Delicate 4-point celestial star sparkle.
+    StarSpark,
+    /// Tapered luminous comet/beam pulse streak.
     BeamTrail,
+    /// Slender golden starlight waterfall thread.
     GoldWaterfall,
+    /// Rising firework rocket trail.
     FireworkRocket,
+    /// Weeping-willow firework glowing streak.
     FireworkStreak,
+    /// Warm rounded glowing Kongming sky lantern.
     Lantern,
 }
 
@@ -148,7 +137,6 @@ pub struct ActiveShow {
     pub elapsed: f32,
     pub completed_at: f32,
     pub dissolve_start: f32,
-    clusters: Vec<ClusterTrack>,
     tracks: Vec<PieceTrack>,
     pub particles: Vec<LiveParticle>,
     rng: u64,
@@ -204,211 +192,106 @@ impl ActiveShow {
             ^ ((projector_pos[2] as u64).wrapping_mul(19_349_663))
             ^ (texture_revision.wrapping_mul(0x517C_C1B7_2722_0A95));
 
-        // Partition grid into 2–3 spatially contiguous clusters so adjacent pieces interlock
-        // into big floating blocks BEFORE those big blocks merge into the complete picture!
-        let cluster_count: usize = if puzzle.cols >= 4 && puzzle.rows >= 3 {
-            3
-        } else {
-            2
-        };
-        let assign_cluster = |col: u8, row: u8| -> usize {
-            if cluster_count == 3 {
-                let half_c = puzzle.cols / 2;
-                let lower_r = puzzle.rows - (puzzle.rows / 3).max(1);
-                if row >= lower_r {
-                    0 // Bottom wide cluster
-                } else if col < half_c {
-                    1 // Upper-left cluster
-                } else {
-                    2 // Upper-right cluster
-                }
-            } else if col < (puzzle.cols / 2).max(1) {
-                0
-            } else {
-                1
-            }
-        };
-
-        // Compute each cluster's centroid in final canvas coordinates.
-        let mut c_sum = vec![(0.0_f32, 0.0_f32, 0usize, 0xFF_E690u32); cluster_count];
-        for p in &puzzle.pieces {
-            let ci = assign_cluster(p.col, p.row);
-            let tr = (f32::from(p.col) + 0.5 - f32::from(puzzle.cols) * 0.5) * cell_w;
-            let tu = (f32::from(puzzle.rows) * 0.5 - (f32::from(p.row) + 0.5)) * cell_h;
-            c_sum[ci].0 += tr;
-            c_sum[ci].1 += tu;
-            c_sum[ci].2 += 1;
-            c_sum[ci].3 = p.accent_rgb;
-        }
-
-        // Phase timing budget:
-        // [0 .. ~65%]  Stage 0/1/2A: beam launch -> piece sketch -> snap into local sub-clusters
-        // [~65%..~77%] Cluster hold: 2-3 large interlocked chunks hover dramatically in the sky!
-        // [~77%..100%] Stage 2B: big clusters rotate upright and merge into one complete picture!
-        let beam_len = 0.95_f32;
-        let gather_len = (total_dur * 0.14).clamp(1.5, 3.2);
-        let sub_fly_len = (total_dur * 0.11).clamp(1.1, 2.2);
-        let cluster_hold = (total_dur * 0.11).clamp(1.4, 2.6);
-        let grand_merge_len = (total_dur * 0.16).clamp(1.8, 3.4);
-        let stagger_span =
-            (total_dur - beam_len - gather_len - sub_fly_len - cluster_hold - grand_merge_len)
-                .max(2.0);
-
-        let mut clusters = Vec::with_capacity(cluster_count);
-        let mut cluster_sub_done = vec![0.0_f32; cluster_count];
-
-        for ci in 0..cluster_count {
-            let (sr, su, cnt, accent) = c_sum[ci];
-            let local_r = if cnt > 0 { sr / cnt as f32 } else { 0.0 };
-            let local_u = if cnt > 0 { su / cnt as f32 } else { 0.0 };
-
-            // Spread the 2–3 sub-clusters cleanly apart in sky space (left, right, elevated/forward)
-            let (off_r, off_u, off_f, rot) = match (cluster_count, ci) {
-                (3, 0) => (0.0, -total_h * 0.34, -2.8, [0.10, -0.14, 0.06]),
-                (3, 1) => (-total_w * 0.36, total_h * 0.28, 2.6, [-0.12, 0.24, -0.10]),
-                (3, _) => (total_w * 0.36, total_h * 0.26, 1.8, [-0.08, -0.24, 0.12]),
-                (_, 0) => (-total_w * 0.34, total_h * 0.10, -2.0, [0.08, 0.22, -0.09]),
-                _ => (total_w * 0.34, -total_h * 0.08, 2.2, [-0.08, -0.22, 0.09]),
-            };
-
-            let hover_pos = [
-                canvas_center[0]
-                    + f64::from(
-                        right_axis[0] * (local_r + off_r)
-                            + up_axis[0] * (local_u + off_u)
-                            + forward_axis[0] * off_f,
-                    ),
-                canvas_center[1]
-                    + f64::from(
-                        right_axis[1] * (local_r + off_r)
-                            + up_axis[1] * (local_u + off_u)
-                            + forward_axis[1] * off_f,
-                    ),
-                canvas_center[2]
-                    + f64::from(
-                        right_axis[2] * (local_r + off_r)
-                            + up_axis[2] * (local_u + off_u)
-                            + forward_axis[2] * off_f,
-                    ),
-            ];
-
-            clusters.push(ClusterTrack {
-                local_center_right: local_r,
-                local_center_up: local_u,
-                hover_pos,
-                hover_rot: rot,
-                t_merge_start: 0.0,
-                t_merge_end: 0.0,
-                merged_burst: false,
-                accent_rgb: accent,
-            });
-        }
-
-        // Order pieces cluster-by-cluster so each big chunk visibly locks together!
+        // Continuous rhythmic bottom-to-top flowing diagonal wave so every piece connects
+        // organically to its neighbors with zero jarring big-chunk jumps!
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| {
             let pa = &puzzle.pieces[a];
             let pb = &puzzle.pieces[b];
-            let ca = assign_cluster(pa.col, pa.row);
-            let cb = assign_cluster(pb.col, pb.row);
-            ca.cmp(&cb)
-                .then_with(|| pb.row.cmp(&pa.row))
+            let row_a = f32::from(puzzle.rows.saturating_sub(1 + pa.row));
+            let row_b = f32::from(puzzle.rows.saturating_sub(1 + pb.row));
+            let wave_a = row_a * 1.15 + f32::from(pa.col) * 0.42;
+            let wave_b = row_b * 1.15 + f32::from(pb.col) * 0.42;
+            wave_a
+                .partial_cmp(&wave_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| pa.col.cmp(&pb.col))
         });
 
+        let beam_len = 0.68_f32;
+        let gather_len = (total_dur * 0.14).clamp(1.4, 2.6);
+        let hover_beat = 0.30_f32;
+        let fly_len = (total_dur * 0.11).clamp(0.95, 1.65);
+        let stagger_span = (total_dur - beam_len - gather_len - hover_beat - fly_len).max(2.4);
+
         let mut tracks = Vec::with_capacity(n);
+        let mut max_end = 0.0_f32;
         for (rank, &piece_idx) in order.iter().enumerate() {
             let p = &puzzle.pieces[piece_idx];
-            let ci = assign_cluster(p.col, p.row);
-            let cl = &clusters[ci];
             let target_right = (f32::from(p.col) + 0.5 - f32::from(puzzle.cols) * 0.5) * cell_w;
             let target_up = (f32::from(puzzle.rows) * 0.5 - (f32::from(p.row) + 0.5)) * cell_h;
-            let cluster_rel_right = target_right - cl.local_center_right;
-            let cluster_rel_up = target_up - cl.local_center_up;
 
             let frac = if n > 1 {
                 rank as f32 / (n - 1) as f32
             } else {
                 0.0
             };
-            let t_beam_start = 0.25 + frac * stagger_span;
+            let t_beam_start = 0.20 + frac * stagger_span;
             let t_gather_start = t_beam_start + beam_len;
             let t_gather_end = t_gather_start + gather_len;
-            let t_sub_start = t_gather_end + 0.35;
-            let t_sub_end = t_sub_start + sub_fly_len;
-            cluster_sub_done[ci] = cluster_sub_done[ci].max(t_sub_end);
+            let t_fly_start = t_gather_end + hover_beat;
+            let t_fly_end = t_fly_start + fly_len;
+            max_end = max_end.max(t_fly_end);
 
-            // Spawn each individual piece near its parent cluster hover area so Stage 2A reads cleanly.
-            let spread_x = (next_f32(&mut rng) - 0.5) * total_w * 0.85;
-            let spread_y = (next_f32(&mut rng) - 0.4) * total_h * 0.75 + 2.0;
-            let spread_z = (next_f32(&mut rng) - 0.5) * 6.5;
+            // Stage each piece gracefully slightly outward and forward from its own final slot
+            // so the assembly reads like an effortless, continuous blooming wave!
+            let spread_r = target_right * 1.32 + (next_f32(&mut rng) - 0.5) * cell_w * 1.25;
+            let spread_u = target_up * 1.24 + (next_f32(&mut rng) - 0.35) * cell_h * 1.35 + 1.2;
+            let spread_f = -2.2 - next_f32(&mut rng) * 4.2;
             let stage_pos = [
-                cl.hover_pos[0]
+                canvas_center[0]
                     + f64::from(
-                        right_axis[0] * (cluster_rel_right * 1.45 + spread_x)
-                            + up_axis[0] * (cluster_rel_up * 1.45 + spread_y)
-                            + forward_axis[0] * spread_z,
+                        right_axis[0] * spread_r
+                            + up_axis[0] * spread_u
+                            + forward_axis[0] * spread_f,
                     ),
-                cl.hover_pos[1]
+                canvas_center[1]
                     + f64::from(
-                        right_axis[1] * (cluster_rel_right * 1.45 + spread_x)
-                            + up_axis[1] * (cluster_rel_up * 1.45 + spread_y)
-                            + forward_axis[1] * spread_z,
+                        right_axis[1] * spread_r
+                            + up_axis[1] * spread_u
+                            + forward_axis[1] * spread_f,
                     ),
-                cl.hover_pos[2]
+                canvas_center[2]
                     + f64::from(
-                        right_axis[2] * (cluster_rel_right * 1.45 + spread_x)
-                            + up_axis[2] * (cluster_rel_up * 1.45 + spread_y)
-                            + forward_axis[2] * spread_z,
+                        right_axis[2] * spread_r
+                            + up_axis[2] * spread_u
+                            + forward_axis[2] * spread_f,
                     ),
             ];
             let stage_rot = [
-                (next_f32(&mut rng) - 0.5) * 0.45,
-                (next_f32(&mut rng) - 0.5) * 0.75,
-                (next_f32(&mut rng) - 0.5) * 0.50,
+                (next_f32(&mut rng) - 0.5) * 0.36,
+                (next_f32(&mut rng) - 0.5) * 0.62,
+                (next_f32(&mut rng) - 0.5) * 0.38,
             ];
 
-            let arc_side = (next_f32(&mut rng) - 0.5) * 5.0;
-            let arc_up = 1.8 + next_f32(&mut rng) * 3.8;
+            let arc_side = (next_f32(&mut rng) - 0.5) * 3.6;
+            let arc_up = 1.4 + next_f32(&mut rng) * 2.8;
             let beam_arc = [right_axis[0] * arc_side, arc_up, right_axis[2] * arc_side];
 
             let mut particle_seeds = Vec::with_capacity(p.samples.len());
             for _ in 0..p.samples.len() {
                 let ang = next_f32(&mut rng) * std::f32::consts::TAU;
-                let rad = 1.4 + next_f32(&mut rng) * (total_w * 0.28).clamp(2.4, 6.5);
-                let dy = (next_f32(&mut rng) - 0.55) * 3.6;
+                let rad = 1.0 + next_f32(&mut rng) * (total_w * 0.22).clamp(1.8, 5.2);
+                let dy = (next_f32(&mut rng) - 0.52) * 2.8;
                 particle_seeds.push([ang.cos() * rad, dy, ang.sin() * rad]);
             }
 
             tracks.push(PieceTrack {
                 piece_idx,
-                cluster_idx: ci,
                 target_right,
                 target_up,
-                cluster_rel_right,
-                cluster_rel_up,
                 stage_pos,
                 stage_rot,
                 t_beam_start,
                 t_gather_start,
                 t_gather_end,
-                t_sub_start,
-                t_sub_end,
+                t_fly_start,
+                t_fly_end,
                 beam_burst: false,
-                sub_snapped: false,
+                snapped: false,
                 beam_arc,
                 particle_seeds,
             });
-        }
-
-        // Schedule Stage 2B: once ALL sub-clusters have formed and hovered for `cluster_hold`,
-        // launch the grand merge in a tight dramatic crescendo!
-        let all_clusters_formed = cluster_sub_done.iter().copied().fold(0.0_f32, f32::max);
-        let mut max_end = 0.0_f32;
-        for (ci, cl) in clusters.iter_mut().enumerate() {
-            cl.t_merge_start = all_clusters_formed + cluster_hold + (ci as f32) * 0.35;
-            cl.t_merge_end = cl.t_merge_start + grand_merge_len;
-            max_end = max_end.max(cl.t_merge_end);
         }
 
         let mut show = Self {
@@ -435,13 +318,12 @@ impl ActiveShow {
             elapsed: 0.0,
             completed_at: max_end,
             dissolve_start: 0.0,
-            clusters,
             tracks,
-            particles: Vec::with_capacity(3400),
+            particles: Vec::with_capacity(1400),
             rng,
             launched_cue: false,
             slideshow_dispatched: false,
-            firework_cooldown: 2.2,
+            firework_cooldown: 1.5,
             lantern_cooldown: 0.55,
             waterfall_accum: 0.0,
             beam_accum: 0.0,
@@ -449,24 +331,45 @@ impl ActiveShow {
             texture_revision,
         };
 
-        if show.fireworks {
-            for _ in 0..9 {
+        if cfg.fireworks {
+            for _ in 0..10 {
                 show.spawn_lantern(true);
             }
         }
         show
     }
 
+    pub fn active_subtitle(&self) -> Option<(&str, f32)> {
+        if !self.subtitles_enabled || self.phase == ShowPhase::Dissolving {
+            return None;
+        }
+        let clock = if self.subtitle_track.is_timed {
+            self.music_clock
+        } else {
+            self.elapsed
+        };
+        self.subtitle_track.active_at(clock)
+    }
+
     pub fn seamless_blend(&self) -> f32 {
         if !self.seamless_finish || self.phase != ShowPhase::Completed {
             return 0.0;
         }
-        ((self.elapsed - self.completed_at - 0.25) / 1.15).clamp(0.0, 1.0)
+        let since = (self.elapsed - self.completed_at).max(0.0);
+        ease_in_out_cubic((since / 1.4).clamp(0.0, 1.0))
     }
 
     pub fn full_canvas_pose(&self) -> Option<FullCanvasPose> {
-        let blend = self.seamless_blend();
-        if blend <= 0.01 {
+        let mut alpha = self.seamless_blend();
+        if self.phase == ShowPhase::Dissolving {
+            let fade = (1.0 - (self.elapsed - self.dissolve_start) / 0.5).clamp(0.0, 1.0);
+            alpha = if self.seamless_finish && self.dissolve_start > self.completed_at {
+                fade
+            } else {
+                0.0
+            };
+        }
+        if alpha <= 0.01 {
             return None;
         }
         Some(FullCanvasPose {
@@ -475,16 +378,8 @@ impl ActiveShow {
             up_axis: self.up_axis,
             half_w: self.cell_w * f32::from(self.puzzle.cols) * 0.5,
             half_h: self.cell_h * f32::from(self.puzzle.rows) * 0.5,
-            alpha: blend,
+            alpha,
         })
-    }
-
-    /// Active glowing 3D subtitle line & alpha for the current frame.
-    pub fn active_subtitle(&self) -> Option<(&str, f32)> {
-        if !self.subtitles_enabled || self.phase == ShowPhase::Dissolving {
-            return None;
-        }
-        self.subtitle_track.active_at(self.music_clock)
     }
 
     pub fn begin_dissolve(&mut self) {
@@ -497,33 +392,39 @@ impl ActiveShow {
         let poses = self.piece_poses_raw(1.0);
         for pose in poses {
             let piece = &self.puzzle.pieces[pose.piece_idx];
-            for sample in &piece.samples {
+            for (idx, sample) in piece.samples.iter().enumerate() {
+                if self.particles.len() >= MAX_PARTICLES {
+                    break;
+                }
                 let sx = sample.local_x * self.cell_w;
                 let sy = -sample.local_y * self.cell_h;
-                let wx = pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
-                let wy = pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
-                let wz = pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
-                let vx = (next_f32(&mut self.rng) - 0.5) * 2.2;
-                let vy = 0.7 + next_f32(&mut self.rng) * 2.5;
-                let vz = (next_f32(&mut self.rng) - 0.5) * 2.2;
-                let life = 2.6 + next_f32(&mut self.rng) * 2.4;
+                let px = pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
+                let py = pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
+                let pz = pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
+                let spread_x = (next_f32(&mut self.rng) - 0.5) * 4.0;
+                let spread_y = 0.6 + next_f32(&mut self.rng) * 3.0;
+                let spread_z = (next_f32(&mut self.rng) - 0.5) * 4.0;
                 self.particles.push(LiveParticle {
-                    pos: [wx, wy, wz],
-                    vel: [vx, vy, vz],
-                    gravity: -0.12,
-                    drag: 0.985,
+                    pos: [px, py, pz],
+                    vel: [spread_x, spread_y, spread_z],
+                    gravity: -0.75,
+                    drag: 0.968,
                     age: 0.0,
-                    max_age: life,
-                    size: (self.cell_w * 0.044).clamp(0.08, 0.22),
+                    max_age: 2.2 + next_f32(&mut self.rng) * 2.2,
+                    size: (self.cell_w * 0.026).clamp(0.055, 0.13),
                     rgb: sample.rgb,
-                    kind: ParticleKind::Spark,
+                    kind: if idx % 6 == 0 {
+                        ParticleKind::StarSpark
+                    } else {
+                        ParticleKind::Spark
+                    },
                 });
             }
         }
     }
 
-    pub fn tick(&mut self, dt: f32) -> TickOutcome {
-        let dt = dt.clamp(0.0, 0.1);
+    pub fn tick(&mut self, dt_raw: f32) -> TickOutcome {
+        let dt = dt_raw.clamp(0.0, 0.1);
         self.elapsed += dt;
         self.music_clock += dt;
         let mut cues = Vec::new();
@@ -532,7 +433,7 @@ impl ActiveShow {
         if !self.launched_cue {
             self.launched_cue = true;
             if self.sound_effects {
-                cues.push(AudioCue::LaunchBeam(self.origin));
+                cues.push(AudioCue::ShowLaunch(self.origin));
             }
         }
 
@@ -547,7 +448,6 @@ impl ActiveShow {
             }
         }
 
-        // Slideshow mode: hold the completed masterpiece for 8.5s, then request the next photo!
         if self.play_mode == PlayMode::Slideshow
             && self.phase == ShowPhase::Completed
             && !self.slideshow_dispatched
@@ -564,12 +464,12 @@ impl ActiveShow {
         }
 
         self.beam_accum += dt;
-        let emit_beam = self.beam_accum >= 0.022;
+        let emit_beam = self.beam_accum >= 0.024;
         if emit_beam {
             self.beam_accum = 0.0;
         }
         self.waterfall_accum += dt;
-        let emit_waterfall = self.waterfall_accum >= 0.032;
+        let emit_waterfall = self.waterfall_accum >= 0.028;
         if emit_waterfall {
             self.waterfall_accum = 0.0;
         }
@@ -579,36 +479,10 @@ impl ActiveShow {
         let mut scan_sparks: Vec<([f64; 3], u32)> = Vec::new();
         let mut snap_events: Vec<([f64; 3], u32)> = Vec::new();
         let mut waterfall_sources: Vec<([f64; 3], u32)> = Vec::new();
-        let total_snaps = (self.tracks.len() + self.clusters.len()).max(1);
-
-        // Stage 2B: grand cluster merge bursts!
-        for cl in &mut self.clusters {
-            if self.elapsed >= cl.t_merge_end && !cl.merged_burst {
-                cl.merged_burst = true;
-                let target = [
-                    self.canvas_center[0]
-                        + f64::from(
-                            self.right_axis[0] * cl.local_center_right
-                                + self.up_axis[0] * cl.local_center_up,
-                        ),
-                    self.canvas_center[1]
-                        + f64::from(
-                            self.right_axis[1] * cl.local_center_right
-                                + self.up_axis[1] * cl.local_center_up,
-                        ),
-                    self.canvas_center[2]
-                        + f64::from(
-                            self.right_axis[2] * cl.local_center_right
-                                + self.up_axis[2] * cl.local_center_up,
-                        ),
-                ];
-                snap_events.push((target, cl.accent_rgb));
-            }
-        }
+        let total_snaps = self.tracks.len().max(1);
 
         for track in &mut self.tracks {
             let accent = self.puzzle.pieces[track.piece_idx].accent_rgb;
-            let cl = &self.clusters[track.cluster_idx];
 
             if emit_beam
                 && self.phase != ShowPhase::Dissolving
@@ -638,23 +512,31 @@ impl ActiveShow {
                     .clamp(0.0, 1.0);
                 let scan_pt = scan_point_on_piece(
                     track,
-                    cl,
                     self.elapsed,
-                    g_t,
                     self.canvas_center,
                     self.right_axis,
                     self.up_axis,
                     self.forward_axis,
                     self.cell_w,
                     self.cell_h,
+                    g_t,
                 );
                 let dx = (scan_pt[0] - self.origin[0]) as f32;
                 let dy = (scan_pt[1] - self.origin[1]) as f32;
                 let dz = (scan_pt[2] - self.origin[2]) as f32;
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
-                let speed = (dist / 0.52).clamp(24.0, 48.0);
-                let vel = [dx / dist * speed, dy / dist * speed, dz / dist * speed];
-                directed_pulses.push((self.origin, vel, accent));
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.5);
+                let dir = [dx / dist, dy / dist, dz / dist];
+                let frac = (self.elapsed * 2.8 + track.piece_idx as f32 * 0.37).fract();
+                let pulse_pos = [
+                    self.origin[0] + f64::from(dx * frac),
+                    self.origin[1] + f64::from(dy * frac),
+                    self.origin[2] + f64::from(dz * frac),
+                ];
+                directed_pulses.push((
+                    pulse_pos,
+                    [dir[0] * 18.0, dir[1] * 18.0, dir[2] * 18.0],
+                    accent,
+                ));
                 scan_sparks.push((scan_pt, accent));
             }
 
@@ -663,30 +545,25 @@ impl ActiveShow {
                 comet_arrivals.push((track.stage_pos, accent));
             }
 
-            if self.elapsed >= track.t_sub_end && !track.sub_snapped {
-                track.sub_snapped = true;
-                let pose = compute_track_pose(
-                    track,
-                    cl,
-                    self.elapsed,
+            if self.elapsed >= track.t_fly_end && !track.snapped {
+                track.snapped = true;
+                let target = final_slot_pos(
                     self.canvas_center,
                     self.right_axis,
                     self.up_axis,
-                    self.forward_axis,
-                    self.cell_w,
-                    self.cell_h,
+                    track.target_right,
+                    track.target_up,
                 );
-                snap_events.push((pose.center, accent));
+                snap_events.push((target, accent));
             }
 
             if emit_waterfall
                 && self.phase != ShowPhase::Dissolving
                 && self.elapsed >= track.t_gather_start
-                && self.elapsed <= cl.t_merge_end + 0.6
+                && self.elapsed <= track.t_fly_end + 0.15
             {
                 let pose = compute_track_pose(
                     track,
-                    cl,
                     self.elapsed,
                     self.canvas_center,
                     self.right_axis,
@@ -700,58 +577,56 @@ impl ActiveShow {
         }
 
         for (pos, vel, accent) in directed_pulses {
-            if self.particles.len() < 4200 {
+            if self.particles.len() < MAX_PARTICLES {
                 self.particles.push(LiveParticle {
                     pos,
                     vel,
                     gravity: 0.0,
-                    drag: 0.995,
+                    drag: 0.99,
                     age: 0.0,
-                    max_age: 0.54,
-                    size: 0.095,
-                    rgb: if next_f32(&mut self.rng) < 0.55 {
-                        0xFF_F3B8
-                    } else {
-                        accent
-                    },
+                    max_age: 0.24,
+                    size: 0.085,
+                    rgb: blend_rgb(0xFF_F0AC, accent, 0.55),
                     kind: ParticleKind::BeamTrail,
                 });
             }
         }
 
         for (pt, accent) in scan_sparks {
-            if self.particles.len() < 4200 {
-                for _ in 0..2 {
-                    self.particles.push(LiveParticle {
-                        pos: pt,
-                        vel: [
-                            (next_f32(&mut self.rng) - 0.5) * 2.4,
-                            (next_f32(&mut self.rng) - 0.4) * 2.4,
-                            (next_f32(&mut self.rng) - 0.5) * 2.4,
-                        ],
-                        gravity: -1.4,
-                        drag: 0.94,
-                        age: 0.0,
-                        max_age: 0.42 + next_f32(&mut self.rng) * 0.35,
-                        size: 0.075,
-                        rgb: if next_f32(&mut self.rng) < 0.5 {
-                            0xFF_F0A8
-                        } else {
-                            accent
-                        },
-                        kind: ParticleKind::Spark,
-                    });
-                }
+            if self.particles.len() < MAX_PARTICLES {
+                self.particles.push(LiveParticle {
+                    pos: pt,
+                    vel: [
+                        (next_f32(&mut self.rng) - 0.5) * 1.8,
+                        (next_f32(&mut self.rng) - 0.35) * 1.8,
+                        (next_f32(&mut self.rng) - 0.5) * 1.8,
+                    ],
+                    gravity: -1.1,
+                    drag: 0.94,
+                    age: 0.0,
+                    max_age: 0.45 + next_f32(&mut self.rng) * 0.30,
+                    size: 0.085,
+                    rgb: if next_f32(&mut self.rng) < 0.55 {
+                        0xFF_F4BE
+                    } else {
+                        accent
+                    },
+                    kind: if next_f32(&mut self.rng) < 0.45 {
+                        ParticleKind::StarSpark
+                    } else {
+                        ParticleKind::Spark
+                    },
+                });
             }
         }
 
         for (pos, accent) in comet_arrivals {
-            self.spawn_ring_burst(pos, accent, 22, 3.0);
+            self.spawn_ring_burst(pos, accent, 18, 2.5);
         }
 
         for (pos, accent) in snap_events {
             self.snapped_count += 1;
-            self.spawn_ring_burst(pos, accent, 34, 4.2);
+            self.spawn_ring_burst(pos, accent, 28, 3.6);
             if self.sound_effects {
                 let progress = self.snapped_count as f32 / total_snaps as f32;
                 cues.push(AudioCue::PieceSnap { pos, progress });
@@ -759,12 +634,12 @@ impl ActiveShow {
         }
 
         for (center, rgb) in waterfall_sources {
-            if self.particles.len() < 4200 {
-                for _ in 0..3 {
-                    let ox = (next_f32(&mut self.rng) - 0.5) * self.cell_w * 0.9;
-                    let oy = (next_f32(&mut self.rng) - 0.5) * self.cell_h * 0.4;
-                    let oz = (next_f32(&mut self.rng) - 0.5) * 0.45;
-                    let is_gold = next_f32(&mut self.rng) < 0.78;
+            if self.particles.len() < MAX_PARTICLES {
+                for _ in 0..2 {
+                    let ox = (next_f32(&mut self.rng) - 0.5) * self.cell_w * 0.85;
+                    let oy = (next_f32(&mut self.rng) - 0.5) * self.cell_h * 0.35;
+                    let oz = (next_f32(&mut self.rng) - 0.5) * 0.35;
+                    let is_gold = next_f32(&mut self.rng) < 0.80;
                     let color = if is_gold { 0xFF_E78C } else { rgb };
                     self.particles.push(LiveParticle {
                         pos: [
@@ -775,15 +650,15 @@ impl ActiveShow {
                                 + f64::from(self.right_axis[2] * ox + self.forward_axis[2] * oz),
                         ],
                         vel: [
-                            (next_f32(&mut self.rng) - 0.5) * 0.85,
-                            -1.8 - next_f32(&mut self.rng) * 2.5,
-                            (next_f32(&mut self.rng) - 0.5) * 0.85,
+                            (next_f32(&mut self.rng) - 0.5) * 0.65,
+                            -1.8 - next_f32(&mut self.rng) * 2.4,
+                            (next_f32(&mut self.rng) - 0.5) * 0.65,
                         ],
-                        gravity: -2.4,
-                        drag: 0.985,
+                        gravity: -2.2,
+                        drag: 0.986,
                         age: 0.0,
-                        max_age: 1.2 + next_f32(&mut self.rng) * 1.4,
-                        size: (self.cell_w * 0.028).clamp(0.065, 0.16),
+                        max_age: 1.2 + next_f32(&mut self.rng) * 1.3,
+                        size: (self.cell_w * 0.022).clamp(0.048, 0.11),
                         rgb: color,
                         kind: ParticleKind::GoldWaterfall,
                     });
@@ -794,12 +669,12 @@ impl ActiveShow {
         if self.fireworks && self.phase != ShowPhase::Dissolving {
             self.firework_cooldown -= dt;
             if self.firework_cooldown <= 0.0 {
-                self.firework_cooldown = 3.0 + next_f32(&mut self.rng) * 2.8;
+                self.firework_cooldown = 2.8 + next_f32(&mut self.rng) * 2.5;
                 self.launch_firework_rocket(&mut cues);
             }
             self.lantern_cooldown -= dt;
-            if self.lantern_cooldown <= 0.0 && self.particles.len() < 4200 {
-                self.lantern_cooldown = 1.05 + next_f32(&mut self.rng) * 0.9;
+            if self.lantern_cooldown <= 0.0 && self.particles.len() < MAX_PARTICLES {
+                self.lantern_cooldown = 1.15 + next_f32(&mut self.rng) * 0.95;
                 self.spawn_lantern(false);
             }
         }
@@ -821,7 +696,7 @@ impl ActiveShow {
             p.vel[1] = p.vel[1] * drag_factor + p.gravity * dt;
             p.vel[2] *= drag_factor;
             if p.kind == ParticleKind::Lantern {
-                let sway = (self.elapsed * 0.8 + (i as f32) * 0.7).sin() * 0.22;
+                let sway = (self.elapsed * 0.75 + (i as f32) * 0.7).sin() * 0.22;
                 p.pos[0] += f64::from((p.vel[0] + sway) * dt);
             } else {
                 p.pos[0] += f64::from(p.vel[0] * dt);
@@ -852,15 +727,16 @@ impl ActiveShow {
     }
 
     fn spawn_ring_burst(&mut self, center: [f64; 3], accent_rgb: u32, count: usize, max_spd: f32) {
-        if self.particles.len() > 4300 {
+        if self.particles.len() > MAX_PARTICLES {
             return;
         }
         for k in 0..count {
             let theta =
                 (k as f32 / count as f32) * std::f32::consts::TAU + next_f32(&mut self.rng) * 0.18;
-            let elev = (next_f32(&mut self.rng) - 0.5) * 0.9;
-            let speed = max_spd * (0.45 + next_f32(&mut self.rng) * 0.75);
-            let rgb = if k % 3 == 0 { 0xFF_F5BA } else { accent_rgb };
+            let elev = (next_f32(&mut self.rng) - 0.5) * 0.85;
+            let speed = max_spd * (0.42 + next_f32(&mut self.rng) * 0.72);
+            let is_star = k % 3 == 0;
+            let rgb = if is_star { 0xFF_F7CC } else { accent_rgb };
             self.particles.push(LiveParticle {
                 pos: center,
                 vel: [
@@ -868,19 +744,27 @@ impl ActiveShow {
                     elev.sin() * speed,
                     theta.sin() * elev.cos() * speed,
                 ],
-                gravity: -1.6,
+                gravity: -1.4,
                 drag: 0.945,
                 age: 0.0,
-                max_age: 0.7 + next_f32(&mut self.rng) * 0.75,
-                size: (self.cell_w * 0.032).clamp(0.075, 0.18),
+                max_age: 0.65 + next_f32(&mut self.rng) * 0.65,
+                size: if is_star {
+                    (self.cell_w * 0.042).clamp(0.095, 0.22)
+                } else {
+                    (self.cell_w * 0.028).clamp(0.06, 0.14)
+                },
                 rgb,
-                kind: ParticleKind::Spark,
+                kind: if is_star {
+                    ParticleKind::StarSpark
+                } else {
+                    ParticleKind::Spark
+                },
             });
         }
     }
 
     fn launch_firework_rocket(&mut self, cues: &mut Vec<AudioCue>) {
-        if self.particles.len() > 4000 {
+        if self.particles.len() > MAX_PARTICLES - 120 {
             return;
         }
         let total_w = self.cell_w * f32::from(self.puzzle.cols);
@@ -890,32 +774,32 @@ impl ActiveShow {
         } else {
             1.0
         };
-        let offset_r = side * (total_w * 0.65 + next_f32(&mut self.rng) * (total_w * 0.45));
-        let offset_f = 3.0 + next_f32(&mut self.rng) * 7.0;
+        let offset_r = side * (total_w * 0.62 + next_f32(&mut self.rng) * (total_w * 0.42));
+        let offset_f = 2.5 + next_f32(&mut self.rng) * 6.5;
         let launch_pos = [
             self.canvas_center[0]
                 + f64::from(self.right_axis[0] * offset_r + self.forward_axis[0] * offset_f),
-            self.canvas_center[1] - f64::from(total_h * 0.55),
+            self.canvas_center[1] - f64::from(total_h * 0.52),
             self.canvas_center[2]
                 + f64::from(self.right_axis[2] * offset_r + self.forward_axis[2] * offset_f),
         ];
         let palette = [0xFF_E47A, 0xFF_CC5C, 0x7A_F6FF, 0xB8_FF9E, 0xFF_A8DC];
         let rgb = palette[(next_u32(&mut self.rng) as usize) % palette.len()];
-        let rise_h = total_h * (0.85 + next_f32(&mut self.rng) * 0.55);
-        let fuse = 1.05 + next_f32(&mut self.rng) * 0.35;
+        let rise_h = total_h * (0.85 + next_f32(&mut self.rng) * 0.50);
+        let fuse = 1.0 + next_f32(&mut self.rng) * 0.32;
         let vy = rise_h / fuse;
         self.particles.push(LiveParticle {
             pos: launch_pos,
             vel: [
-                (next_f32(&mut self.rng) - 0.5) * 1.4,
+                (next_f32(&mut self.rng) - 0.5) * 1.2,
                 vy,
-                (next_f32(&mut self.rng) - 0.5) * 1.4,
+                (next_f32(&mut self.rng) - 0.5) * 1.2,
             ],
-            gravity: -1.2,
+            gravity: -1.1,
             drag: 0.992,
             age: 0.0,
             max_age: fuse,
-            size: 0.16,
+            size: 0.11,
             rgb,
             kind: ParticleKind::FireworkRocket,
         });
@@ -925,15 +809,15 @@ impl ActiveShow {
     }
 
     fn detonate_willow_firework(&mut self, center: [f64; 3], base_rgb: u32) {
-        if self.particles.len() > 4100 {
+        if self.particles.len() > MAX_PARTICLES - 120 {
             return;
         }
-        for k in 0..108 {
+        for k in 0..96 {
             let z = next_f32(&mut self.rng) * 2.0 - 1.0;
             let phi = next_f32(&mut self.rng) * std::f32::consts::TAU;
             let r_xy = (1.0 - z * z).max(0.0).sqrt();
-            let shell = if k % 4 == 0 { 0.62 } else { 1.0 };
-            let speed = (5.2 + next_f32(&mut self.rng) * 4.8) * shell;
+            let shell = if k % 4 == 0 { 0.60 } else { 1.0 };
+            let speed = (4.8 + next_f32(&mut self.rng) * 4.5) * shell;
             let color = if k % 5 == 0 { 0xFF_F8D6 } else { base_rgb };
             self.particles.push(LiveParticle {
                 pos: center,
@@ -942,13 +826,35 @@ impl ActiveShow {
                     z * speed,
                     r_xy * phi.sin() * speed,
                 ],
-                gravity: -2.8,
+                gravity: -2.6,
                 drag: 0.945,
                 age: 0.0,
-                max_age: 1.7 + next_f32(&mut self.rng) * 1.2,
-                size: 0.13,
+                max_age: 1.7 + next_f32(&mut self.rng) * 1.1,
+                size: 0.095,
                 rgb: color,
                 kind: ParticleKind::FireworkStreak,
+            });
+        }
+        // Central delicate starburst flash
+        for _ in 0..14 {
+            let z = next_f32(&mut self.rng) * 2.0 - 1.0;
+            let phi = next_f32(&mut self.rng) * std::f32::consts::TAU;
+            let r_xy = (1.0 - z * z).max(0.0).sqrt();
+            let speed = 1.6 + next_f32(&mut self.rng) * 2.2;
+            self.particles.push(LiveParticle {
+                pos: center,
+                vel: [
+                    r_xy * phi.cos() * speed,
+                    z * speed,
+                    r_xy * phi.sin() * speed,
+                ],
+                gravity: -0.6,
+                drag: 0.93,
+                age: 0.0,
+                max_age: 0.75 + next_f32(&mut self.rng) * 0.45,
+                size: 0.17,
+                rgb: 0xFF_FCE2,
+                kind: ParticleKind::StarSpark,
             });
         }
     }
@@ -956,12 +862,12 @@ impl ActiveShow {
     fn spawn_lantern(&mut self, pre_warm: bool) {
         let total_w = self.cell_w * f32::from(self.puzzle.cols);
         let total_h = self.cell_h * f32::from(self.puzzle.rows);
-        let offset_r = (next_f32(&mut self.rng) - 0.5) * total_w * 2.4;
-        let offset_f = (next_f32(&mut self.rng) - 0.35) * 16.0;
+        let offset_r = (next_f32(&mut self.rng) - 0.5) * total_w * 2.2;
+        let offset_f = (next_f32(&mut self.rng) - 0.35) * 15.0;
         let start_y = if pre_warm {
-            self.canvas_center[1] + f64::from((next_f32(&mut self.rng) - 0.5) * total_h * 1.5)
+            self.canvas_center[1] + f64::from((next_f32(&mut self.rng) - 0.5) * total_h * 1.4)
         } else {
-            self.canvas_center[1] - f64::from(total_h * 0.9)
+            self.canvas_center[1] - f64::from(total_h * 0.85)
         };
         let pos = [
             self.canvas_center[0]
@@ -973,7 +879,7 @@ impl ActiveShow {
         let max_age = 12.0 + next_f32(&mut self.rng) * 9.0;
         self.particles.push(LiveParticle {
             pos,
-            vel: [0.0, 0.65 + next_f32(&mut self.rng) * 0.55, 0.0],
+            vel: [0.0, 0.62 + next_f32(&mut self.rng) * 0.52, 0.0],
             gravity: 0.0,
             drag: 1.0,
             age: if pre_warm {
@@ -982,8 +888,8 @@ impl ActiveShow {
                 0.0
             },
             max_age,
-            size: 0.30 + next_f32(&mut self.rng) * 0.16,
-            rgb: 0xFF_8638,
+            size: 0.46 + next_f32(&mut self.rng) * 0.24,
+            rgb: 0xFF_8C3A,
             kind: ParticleKind::Lantern,
         });
     }
@@ -995,7 +901,6 @@ impl ActiveShow {
         let mut out = Vec::new();
         for tr in &self.tracks {
             let accent = self.puzzle.pieces[tr.piece_idx].accent_rgb;
-            let cl = &self.clusters[tr.cluster_idx];
             if self.elapsed >= tr.t_beam_start && self.elapsed < tr.t_gather_start {
                 let u = ((self.elapsed - tr.t_beam_start) / (tr.t_gather_start - tr.t_beam_start))
                     .clamp(0.0, 1.0);
@@ -1004,7 +909,7 @@ impl ActiveShow {
                     from: self.origin,
                     to: head,
                     rgb: accent,
-                    intensity: 0.90,
+                    intensity: 0.85,
                 });
             } else if self.elapsed >= tr.t_gather_start && self.elapsed < tr.t_gather_end {
                 let g_t = ((self.elapsed - tr.t_gather_start)
@@ -1012,18 +917,17 @@ impl ActiveShow {
                     .clamp(0.0, 1.0);
                 let scan_pt = scan_point_on_piece(
                     tr,
-                    cl,
                     self.elapsed,
-                    g_t,
                     self.canvas_center,
                     self.right_axis,
                     self.up_axis,
                     self.forward_axis,
                     self.cell_w,
                     self.cell_h,
+                    g_t,
                 );
-                let fade = if g_t > 0.8 {
-                    (1.0 - (g_t - 0.8) / 0.2).clamp(0.0, 1.0)
+                let fade = if g_t > 0.78 {
+                    (1.0 - (g_t - 0.78) / 0.22).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -1031,7 +935,7 @@ impl ActiveShow {
                     from: self.origin,
                     to: scan_pt,
                     rgb: accent,
-                    intensity: fade,
+                    intensity: fade * 0.85,
                 });
             }
         }
@@ -1056,10 +960,8 @@ impl ActiveShow {
                 .tracks
                 .iter()
                 .map(|tr| {
-                    let cl = &self.clusters[tr.cluster_idx];
                     let mut p = compute_track_pose(
                         tr,
-                        cl,
                         self.completed_at,
                         self.canvas_center,
                         self.right_axis,
@@ -1078,10 +980,8 @@ impl ActiveShow {
             if self.elapsed < tr.t_gather_start {
                 continue;
             }
-            let cl = &self.clusters[tr.cluster_idx];
             let mut pose = compute_track_pose(
                 tr,
-                cl,
                 self.elapsed,
                 self.canvas_center,
                 self.right_axis,
@@ -1098,23 +998,22 @@ impl ActiveShow {
         out
     }
 
-    pub fn gathering_particles(&self, out: &mut Vec<([f64; 3], f32, u32)>) {
+    /// Fine converging stardust orbs `(pos, radius, argb, is_star)` for stage-1 sketching.
+    pub fn gathering_particles(&self, out: &mut Vec<([f64; 3], f32, u32, bool)>) {
         if self.phase == ShowPhase::Dissolving {
             return;
         }
-        let base_size = (self.cell_w * 0.036).clamp(0.07, 0.19);
+        let base_size = (self.cell_w * 0.032).clamp(0.065, 0.16);
         for tr in &self.tracks {
-            if self.elapsed < tr.t_gather_start || self.elapsed > tr.t_gather_end + 0.12 {
+            if self.elapsed < tr.t_gather_start || self.elapsed > tr.t_gather_end + 0.10 {
                 continue;
             }
             let raw_t = ((self.elapsed - tr.t_gather_start)
                 / (tr.t_gather_end - tr.t_gather_start))
                 .clamp(0.0, 1.0);
             let ease = ease_out_cubic(raw_t);
-            let cl = &self.clusters[tr.cluster_idx];
             let pose = compute_track_pose(
                 tr,
-                cl,
                 self.elapsed,
                 self.canvas_center,
                 self.right_axis,
@@ -1131,14 +1030,14 @@ impl ActiveShow {
             } else {
                 1.0
             };
-            let a8 = (alpha_f * 245.0).round() as u32;
+            let a8 = (alpha_f * 235.0).round() as u32;
             if a8 < 8 {
                 continue;
             }
-            let swirl = (1.0 - ease) * 3.4;
+            let swirl = (1.0 - ease) * 3.2;
             let (sin_s, cos_s) = swirl.sin_cos();
 
-            for (sample, seed) in piece.samples.iter().zip(&tr.particle_seeds) {
+            for (idx, (sample, seed)) in piece.samples.iter().zip(&tr.particle_seeds).enumerate() {
                 let sx = sample.local_x * self.cell_w;
                 let sy = -sample.local_y * self.cell_h;
                 let dest_x =
@@ -1155,37 +1054,51 @@ impl ActiveShow {
                 let py = dest_y + f64::from(seed[1] * rem);
                 let pz = dest_z + f64::from(rz * rem);
 
-                let rgb = if raw_t < 0.30 {
-                    blend_rgb(0xFF_EE9E, sample.rgb, raw_t / 0.30)
+                let rgb = if raw_t < 0.28 {
+                    blend_rgb(0xFF_F0AC, sample.rgb, raw_t / 0.28)
                 } else {
                     sample.rgb
                 };
-                out.push((
-                    [px, py, pz],
-                    base_size * (0.75 + 0.45 * rem),
-                    (a8 << 24) | rgb,
-                ));
+                let is_star = idx % 7 == 0;
+                let sz = if is_star {
+                    base_size * (1.15 + 0.35 * rem)
+                } else {
+                    base_size * (0.68 + 0.38 * rem)
+                };
+                out.push(([px, py, pz], sz, (a8 << 24) | rgb, is_star));
             }
         }
     }
 }
 
+fn final_slot_pos(
+    canvas_center: [f64; 3],
+    base_right: [f32; 3],
+    base_up: [f32; 3],
+    target_right: f32,
+    target_up: f32,
+) -> [f64; 3] {
+    [
+        canvas_center[0] + f64::from(base_right[0] * target_right + base_up[0] * target_up),
+        canvas_center[1] + f64::from(base_right[1] * target_right + base_up[1] * target_up),
+        canvas_center[2] + f64::from(base_right[2] * target_right + base_up[2] * target_up),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_point_on_piece(
     tr: &PieceTrack,
-    cl: &ClusterTrack,
     elapsed: f32,
-    gather_t: f32,
     canvas_center: [f64; 3],
     base_right: [f32; 3],
     base_up: [f32; 3],
     base_fwd: [f32; 3],
     cell_w: f32,
     cell_h: f32,
+    gather_t: f32,
 ) -> [f64; 3] {
     let pose = compute_track_pose(
         tr,
-        cl,
         elapsed,
         canvas_center,
         base_right,
@@ -1195,7 +1108,7 @@ fn scan_point_on_piece(
         cell_h,
     );
     let ang = gather_t * std::f32::consts::TAU * 1.6 + tr.piece_idx as f32;
-    let radius = (1.0 - gather_t * 0.55) * 0.55;
+    let radius = (1.0 - gather_t * 0.55) * 0.52;
     let lx = ang.cos() * radius * cell_w;
     let ly = ang.sin() * radius * cell_h;
     [
@@ -1232,56 +1145,9 @@ fn eval_beam_comet(start: [f64; 3], end: [f64; 3], arc: [f32; 3], u: f32) -> ([f
     (pos, vel)
 }
 
-/// Evaluate the parent sub-cluster's rigid 3D pose `(center, rot)` at `elapsed`.
-fn cluster_pose(
-    cl: &ClusterTrack,
-    elapsed: f32,
-    canvas_center: [f64; 3],
-    base_right: [f32; 3],
-    base_up: [f32; 3],
-) -> ([f64; 3], [f32; 3]) {
-    let final_center = [
-        canvas_center[0]
-            + f64::from(base_right[0] * cl.local_center_right + base_up[0] * cl.local_center_up),
-        canvas_center[1]
-            + f64::from(base_right[1] * cl.local_center_right + base_up[1] * cl.local_center_up),
-        canvas_center[2]
-            + f64::from(base_right[2] * cl.local_center_right + base_up[2] * cl.local_center_up),
-    ];
-
-    if elapsed < cl.t_merge_start {
-        let bob = (elapsed * 1.4).sin() * 0.28;
-        let mut pos = cl.hover_pos;
-        pos[1] += f64::from(bob);
-        let sway = (elapsed * 0.7).sin() * 0.04;
-        let rot = [cl.hover_rot[0], cl.hover_rot[1] + sway, cl.hover_rot[2]];
-        (pos, rot)
-    } else if elapsed < cl.t_merge_end {
-        let u =
-            ((elapsed - cl.t_merge_start) / (cl.t_merge_end - cl.t_merge_start)).clamp(0.0, 1.0);
-        let e = ease_in_out_cubic(u);
-        let arc_h = (u * std::f32::consts::PI).sin() * 1.8;
-        let pos = [
-            cl.hover_pos[0] + (final_center[0] - cl.hover_pos[0]) * f64::from(e),
-            cl.hover_pos[1] + (final_center[1] - cl.hover_pos[1]) * f64::from(e) + f64::from(arc_h),
-            cl.hover_pos[2] + (final_center[2] - cl.hover_pos[2]) * f64::from(e),
-        ];
-        let rem = 1.0 - e;
-        let rot = [
-            cl.hover_rot[0] * rem,
-            cl.hover_rot[1] * rem,
-            cl.hover_rot[2] * rem,
-        ];
-        (pos, rot)
-    } else {
-        (final_center, [0.0, 0.0, 0.0])
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn compute_track_pose(
     tr: &PieceTrack,
-    cl: &ClusterTrack,
     elapsed: f32,
     canvas_center: [f64; 3],
     base_right: [f32; 3],
@@ -1290,72 +1156,56 @@ fn compute_track_pose(
     cell_w: f32,
     cell_h: f32,
 ) -> PiecePose {
-    // Compute this piece's locked rigid slot inside its parent sub-cluster at current `elapsed`.
-    let (cl_center, cl_rot) = cluster_pose(cl, elapsed, canvas_center, base_right, base_up);
-    let (cl_right, cl_up) = rotate_basis(
-        base_right, base_up, base_fwd, cl_rot[0], cl_rot[1], cl_rot[2],
+    let target = final_slot_pos(
+        canvas_center,
+        base_right,
+        base_up,
+        tr.target_right,
+        tr.target_up,
     );
-    let slot_in_cluster = [
-        cl_center[0] + f64::from(cl_right[0] * tr.cluster_rel_right + cl_up[0] * tr.cluster_rel_up),
-        cl_center[1] + f64::from(cl_right[1] * tr.cluster_rel_right + cl_up[1] * tr.cluster_rel_up),
-        cl_center[2] + f64::from(cl_right[2] * tr.cluster_rel_right + cl_up[2] * tr.cluster_rel_up),
-    ];
 
     let (center, rot, alpha, scale, flash) = if elapsed < tr.t_gather_end {
-        // Stage 1: Condensing from laser-scanned stardust.
+        // Stage 1: Condensing from fine laser-scanned stardust.
         let t =
             ((elapsed - tr.t_gather_start) / (tr.t_gather_end - tr.t_gather_start)).clamp(0.0, 1.0);
-        let alpha = ((t - 0.34) / 0.66).clamp(0.0, 1.0);
-        let bob = (elapsed * 1.8 + tr.piece_idx as f32).sin() * 0.25;
+        let alpha = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
+        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.22;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
         (
             c,
             tr.stage_rot,
             alpha,
-            0.86 + 0.14 * ease_out_cubic(t),
-            (1.0 - alpha) * 0.85,
+            0.88 + 0.12 * ease_out_cubic(t),
+            (1.0 - alpha) * 0.65,
         )
-    } else if elapsed < tr.t_sub_start {
-        // Brief hover before locking into its sub-cluster.
-        let bob = (elapsed * 1.8 + tr.piece_idx as f32).sin() * 0.25;
+    } else if elapsed < tr.t_fly_start {
+        // Brief 3D floating hover beat before gliding seamlessly into the canvas.
+        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.22;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
-        (c, tr.stage_rot, 1.0, 1.0, 0.25)
-    } else if elapsed < tr.t_sub_end {
-        // Stage 2A: Individual piece sweeps cleanly into its parent sub-cluster!
-        let u = ((elapsed - tr.t_sub_start) / (tr.t_sub_end - tr.t_sub_start)).clamp(0.0, 1.0);
+        (c, tr.stage_rot, 1.0, 1.0, 0.20)
+    } else if elapsed < tr.t_fly_end {
+        // Stage 2: Smooth continuous S-curve glide straight into its exact final slot!
+        let u = ((elapsed - tr.t_fly_start) / (tr.t_fly_end - tr.t_fly_start)).clamp(0.0, 1.0);
         let e = ease_in_out_cubic(u);
-        let arc_h = (u * std::f32::consts::PI).sin() * 1.4;
+        let arc_h = (u * std::f32::consts::PI).sin() * 1.15;
         let c = [
-            tr.stage_pos[0] + (slot_in_cluster[0] - tr.stage_pos[0]) * f64::from(e),
-            tr.stage_pos[1]
-                + (slot_in_cluster[1] - tr.stage_pos[1]) * f64::from(e)
-                + f64::from(arc_h),
-            tr.stage_pos[2] + (slot_in_cluster[2] - tr.stage_pos[2]) * f64::from(e),
+            tr.stage_pos[0] + (target[0] - tr.stage_pos[0]) * f64::from(e),
+            tr.stage_pos[1] + (target[1] - tr.stage_pos[1]) * f64::from(e) + f64::from(arc_h),
+            tr.stage_pos[2] + (target[2] - tr.stage_pos[2]) * f64::from(e),
         ];
+        let rem = 1.0 - e;
         let r = [
-            tr.stage_rot[0] + (cl_rot[0] - tr.stage_rot[0]) * e,
-            tr.stage_rot[1] + (cl_rot[1] - tr.stage_rot[1]) * e,
-            tr.stage_rot[2] + (cl_rot[2] - tr.stage_rot[2]) * e,
+            tr.stage_rot[0] * rem,
+            tr.stage_rot[1] * rem,
+            tr.stage_rot[2] * rem,
         ];
-        (c, r, 1.0, 1.0, 0.12 * (1.0 - u))
+        (c, r, 1.0, 1.0, 0.14 * (1.0 - u))
     } else {
-        // Locked rigidly inside its sub-cluster -> rides the whole sub-cluster through Stage 2B
-        // grand merge into the final unified picture!
-        let sub_flash = (1.0 - (elapsed - tr.t_sub_end) / 0.45).clamp(0.0, 1.0) * 0.50;
-        let grand_flash = if elapsed >= cl.t_merge_end {
-            (1.0 - (elapsed - cl.t_merge_end) / 0.55).clamp(0.0, 1.0) * 0.65
-        } else {
-            0.0
-        };
-        (
-            slot_in_cluster,
-            cl_rot,
-            1.0,
-            1.0,
-            sub_flash.max(grand_flash),
-        )
+        // Locked smoothly in its final canvas slot with a crisp settling sparkle!
+        let snap_flash = (1.0 - (elapsed - tr.t_fly_end) / 0.42).clamp(0.0, 1.0) * 0.48;
+        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash)
     };
 
     let (right_axis, up_axis) = rotate_basis(base_right, base_up, base_fwd, rot[0], rot[1], rot[2]);
@@ -1422,12 +1272,14 @@ fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
 }
 
 fn next_u32(state: &mut u64) -> u32 {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    (*state >> 32) as u32
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
 }
 
 fn next_f32(state: &mut u64) -> f32 {
-    (next_u32(state) as f32) / (u32::MAX as f32)
+    (next_u32(state) >> 8) as f32 / (1u32 << 24) as f32
 }

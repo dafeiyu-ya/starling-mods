@@ -1,58 +1,97 @@
-//! World-space 3D rendering for the Particle Puzzle Projector v0.2:
+//! World-space 3D rendering for the Particle Puzzle Projector (`v0.3.1`):
 //! - Draws interlocking textured jigsaw pieces (`ATLAS_TEX_ID`) and seamless full artwork
-//!   (`FULL_TEX_ID`) via our optional double-sided translucent `RenderPipeline`.
-//! - Draws luminous projector launch beams, glowing dual-layer stardust particles, golden
-//!   cascading waterfalls, weeping-willow firework streaks, layered warm Kongming lanterns, and
-//!   subtle idle crystal motes floating above nearby placed projectors.
+//!   (`FULL_TEX_ID`) via shader-pack calibrated `RenderPipeline` variants (`Standard` / `Vivid` / `Bloom`).
+//! - Draws ALL particles (circular stardust orbs, 4-point celestial star sparkles, feathered optical
+//!   laser projection beams, slender golden waterfall threads, weeping-willow firework trails) in ONE
+//!   silky GPU batch using our procedural GLSL `glow_particle` (`PipelineBlend::Additive`) shader,
+//!   and warm rounded glowing Kongming sky lanterns via `soft_lantern` (`PipelineBlend::Translucent`)!
+//! - Draws glowing 3D floating sky subtitles / synchronized LRC lyrics via `WorldDrawContext::text`.
 
 use crate::animation::{ActiveShow, FullCanvasPose, ParticleKind, PiecePose};
 use crate::config::ShaderProfile;
 use mod_api::{
     ClientHost, DrawBindings, Identifier, MeshDraw, PipelineBlend, RegisterRenderPipelinesEvent,
     RenderPipeline, RenderPipelineRef, Sampler, SamplerAddress, SamplerFilter, Text, TextureSource,
-    WorldDepth, WorldDrawContext, WorldLine, WorldQuad, WorldRenderView, WorldTextOptions,
+    WorldDepth, WorldDrawContext, WorldQuad, WorldRenderView, WorldTextOptions,
 };
 
 pub const PIPELINE_STANDARD_ID: &str = "particle_puzzle:jigsaw_standard";
 pub const PIPELINE_VIVID_ID: &str = "particle_puzzle:jigsaw_vivid";
 pub const PIPELINE_BLOOM_ID: &str = "particle_puzzle:jigsaw_bloom";
+pub const PIPELINE_GLOW_PARTICLE_ID: &str = "particle_puzzle:glow_particle";
+pub const PIPELINE_SOFT_LANTERN_ID: &str = "particle_puzzle:soft_lantern";
+
 pub const SHADER_ID: &str = "particle_puzzle:core/puzzle_piece";
+pub const PARTICLE_SHADER_ID: &str = "particle_puzzle:core/particle_glow";
+
 pub const ATLAS_TEX_ID: &str = "particle_puzzle:dynamic/atlas";
 pub const FULL_TEX_ID: &str = "particle_puzzle:dynamic/full";
 pub const PREVIEW_TEX_ID: &str = "particle_puzzle:dynamic/preview";
 
+// Procedural shape bands encoded into UV.y for `particle_glow.fsh`
+const UV_ORB: [f32; 2] = [0.0, 1.0];
+const UV_STAR: [f32; 2] = [2.0, 3.0];
+const UV_STREAK: [f32; 2] = [4.0, 5.0];
+const UV_LANTERN: [f32; 2] = [6.0, 7.0];
+
 pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
-    let Ok(shader) = Identifier::parse(SHADER_ID) else {
-        return;
-    };
     let Ok(vsh) = Identifier::parse("minecraft:core/position_tex_color") else {
         return;
     };
-    let make = |id_str: &str, define: Option<&str>| {
-        let Ok(id) = Identifier::parse(id_str) else {
-            return;
+
+    if let Ok(shader) = Identifier::parse(SHADER_ID) {
+        let make = |id_str: &str, define: Option<&str>| {
+            let Ok(id) = Identifier::parse(id_str) else {
+                return;
+            };
+            let mut p = RenderPipeline::new(
+                id,
+                shader.clone(),
+                PipelineBlend::Translucent,
+                WorldDepth::Tested,
+            )
+            .vertex_shader(vsh.clone())
+            .cull(false)
+            .sampler(
+                "PuzzleTex",
+                Sampler::new(SamplerFilter::Linear, SamplerAddress::ClampToEdge),
+            )
+            .optional();
+            if let Some(def) = define {
+                p = p.define(def);
+            }
+            event.register(p);
         };
-        let mut p = RenderPipeline::new(
-            id,
-            shader.clone(),
-            PipelineBlend::Translucent,
-            WorldDepth::Tested,
-        )
-        .vertex_shader(vsh.clone())
-        .cull(false)
-        .sampler(
-            "PuzzleTex",
-            Sampler::new(SamplerFilter::Linear, SamplerAddress::ClampToEdge),
-        )
-        .optional();
-        if let Some(def) = define {
-            p = p.define(def);
+        make(PIPELINE_STANDARD_ID, None);
+        make(PIPELINE_VIVID_ID, Some("SHADER_VIVID"));
+        make(PIPELINE_BLOOM_ID, Some("SHADER_BLOOM"));
+    }
+
+    if let Ok(pshader) = Identifier::parse(PARTICLE_SHADER_ID) {
+        if let Ok(id) = Identifier::parse(PIPELINE_GLOW_PARTICLE_ID) {
+            event.register(
+                RenderPipeline::new(
+                    id,
+                    pshader.clone(),
+                    PipelineBlend::Additive,
+                    WorldDepth::Tested,
+                )
+                .vertex_shader(vsh.clone())
+                .cull(false)
+                .depth_write(false)
+                .optional(),
+            );
         }
-        event.register(p);
-    };
-    make(PIPELINE_STANDARD_ID, None);
-    make(PIPELINE_VIVID_ID, Some("SHADER_VIVID"));
-    make(PIPELINE_BLOOM_ID, Some("SHADER_BLOOM"));
+        if let Ok(id) = Identifier::parse(PIPELINE_SOFT_LANTERN_ID) {
+            event.register(
+                RenderPipeline::new(id, pshader, PipelineBlend::Translucent, WorldDepth::Tested)
+                    .vertex_shader(vsh)
+                    .cull(false)
+                    .depth_write(false)
+                    .optional(),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -60,6 +99,8 @@ pub struct PipelineSet {
     pub standard: Option<RenderPipelineRef>,
     pub vivid: Option<RenderPipelineRef>,
     pub bloom: Option<RenderPipelineRef>,
+    pub glow_particle: Option<RenderPipelineRef>,
+    pub soft_lantern: Option<RenderPipelineRef>,
 }
 
 impl PipelineSet {
@@ -82,9 +123,10 @@ pub struct RenderState {
     uploaded_revision: u64,
     vertex_bytes: Vec<u8>,
     full_vertex_bytes: Vec<u8>,
-    world_lines: Vec<WorldLine>,
-    world_quads: Vec<WorldQuad>,
-    gather_scratch: Vec<([f64; 3], f32, u32)>,
+    additive_particle_bytes: Vec<u8>,
+    lantern_particle_bytes: Vec<u8>,
+    fallback_quads: Vec<WorldQuad>,
+    gather_scratch: Vec<([f64; 3], f32, u32, bool)>,
 }
 
 pub fn resolve_pipelines(render_assets: &dyn mod_api::RenderAssets) -> PipelineSet {
@@ -97,6 +139,8 @@ pub fn resolve_pipelines(render_assets: &dyn mod_api::RenderAssets) -> PipelineS
         standard: get(PIPELINE_STANDARD_ID),
         vivid: get(PIPELINE_VIVID_ID),
         bloom: get(PIPELINE_BLOOM_ID),
+        glow_particle: get(PIPELINE_GLOW_PARTICLE_ID),
+        soft_lantern: get(PIPELINE_SOFT_LANTERN_ID),
     }
 }
 
@@ -135,7 +179,7 @@ impl RenderState {
         self.uploaded_revision = revision;
     }
 
-    /// Draw subtle violet-gold idle crystal motes above nearby known projectors in this dimension.
+    /// Draw silky glowing violet-gold idle crystal motes above nearby known projectors.
     pub fn submit_idle_projectors(
         &mut self,
         view: &WorldRenderView<'_>,
@@ -148,7 +192,8 @@ impl RenderState {
         let cam = view.camera.position;
         let (cam_right, cam_up) = camera_billboard_axes(view.camera.yaw, view.camera.pitch);
         let t = (view.animation_time as f32) * 0.05;
-        self.world_quads.clear();
+        self.additive_particle_bytes.clear();
+        self.fallback_quads.clear();
 
         for &[bx, by, bz] in projectors {
             let ox = f64::from(bx) + 0.5;
@@ -167,27 +212,54 @@ impl RenderState {
                 let r = 0.14 + phase * 0.18;
                 let pos = [
                     ox + f64::from(angle.cos() * r),
-                    oy + f64::from(phase * 0.85),
+                    oy + f64::from(phase * 0.88),
                     oz + f64::from(angle.sin() * r),
                 ];
                 let alpha = (phase * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-                let a8 = (alpha * 200.0).round() as u32;
+                let a8 = (alpha * 220.0).round() as u32;
                 if a8 > 8 {
-                    let rgb = if k % 2 == 0 { 0xFF_E692 } else { 0xB4_8CFF };
-                    push_billboard(
-                        &mut self.world_quads,
-                        pos,
-                        cam_right,
-                        cam_up,
-                        0.042,
-                        0.042,
-                        (a8 << 24) | rgb,
-                    );
+                    let rgb = if k % 2 == 0 { 0xFF_E89E } else { 0xBE_9AFF };
+                    let uv_v = if k == 0 { UV_STAR } else { UV_ORB };
+                    let sz = if k == 0 { 0.12 } else { 0.085 };
+                    if self.pipelines.glow_particle.is_some() {
+                        push_gl_billboard(
+                            &mut self.additive_particle_bytes,
+                            cam,
+                            pos,
+                            cam_right,
+                            cam_up,
+                            sz,
+                            sz,
+                            uv_v,
+                            (a8 << 24) | rgb,
+                        );
+                    } else {
+                        push_fallback_billboard(
+                            &mut self.fallback_quads,
+                            pos,
+                            cam_right,
+                            cam_up,
+                            0.04,
+                            0.04,
+                            (a8 << 24) | rgb,
+                        );
+                    }
                 }
             }
         }
-        if !self.world_quads.is_empty() {
-            let _ = draw.quads(&self.world_quads);
+        if let Some(pipe) = self.pipelines.glow_particle {
+            let vcount = (self.additive_particle_bytes.len() / 24) as u32;
+            if vcount >= 4 {
+                let _ = draw.draw_vertices(
+                    pipe,
+                    &[&self.additive_particle_bytes],
+                    None,
+                    MeshDraw::vertices(0..vcount),
+                    &DrawBindings::default(),
+                );
+            }
+        } else if !self.fallback_quads.is_empty() {
+            let _ = draw.quads(&self.fallback_quads);
         }
     }
 
@@ -262,75 +334,98 @@ impl RenderState {
             }
         }
 
-        // 1.5 Crisp directed laser projection lines from the ground projector lens to each
-        //     launching/scanning piece (gives unmistakable directional projection feel!).
-        self.world_lines.clear();
-        for beam in show.directed_beams() {
-            let a_outer = (beam.intensity * 150.0).round() as u32;
-            let a_core = (beam.intensity * 235.0).round() as u32;
-            if a_outer > 8 {
-                self.world_lines.push(WorldLine::new(
-                    beam.from,
-                    beam.to,
-                    (a_outer << 24) | beam.rgb,
-                    3.2,
-                    WorldDepth::Tested,
-                ));
-                self.world_lines.push(WorldLine::new(
-                    beam.from,
-                    beam.to,
-                    (a_core << 24) | 0xFF_F7D2,
-                    1.35,
-                    WorldDepth::Tested,
-                ));
-            }
-        }
-        if !self.world_lines.is_empty() {
-            let _ = draw.lines(&self.world_lines);
-        }
-
-        // 2. Unlit WorldQuads: fine glowing particles, beams, waterfalls, willow fireworks & lanterns.
-        self.world_quads.clear();
+        // 2. Silky procedural GLSL particles (ONE additive draw call + ONE lantern draw call!)
+        self.additive_particle_bytes.clear();
+        self.lantern_particle_bytes.clear();
+        self.fallback_quads.clear();
 
         if !drew_textured {
             for pose in &poses {
-                push_fallback_mosaic_piece(&mut self.world_quads, show, pose);
+                push_fallback_mosaic_piece(&mut self.fallback_quads, show, pose);
             }
         }
 
-        // Converging stage-1 stardust (dual-layer luminous core + tinted halo!)
-        self.gather_scratch.clear();
-        show.gathering_particles(&mut self.gather_scratch);
-        for &(pos, size, argb) in &self.gather_scratch {
-            let a = (argb >> 24) & 0xFF;
-            let rgb = argb & 0x00FF_FFFF;
-            let halo_a = ((a * 145) / 255).max(8);
-            push_billboard(
-                &mut self.world_quads,
-                pos,
-                cam_right,
-                cam_up,
-                size * 1.45,
-                size * 1.45,
-                (halo_a << 24) | rgb,
-            );
-            push_billboard(
-                &mut self.world_quads,
-                pos,
-                cam_right,
-                cam_up,
-                size * 0.65,
-                size * 0.65,
-                (a << 24) | brighten_rgb(rgb),
-            );
+        let use_glow_shader = self.pipelines.glow_particle.is_some();
+        let use_lantern_shader = self.pipelines.soft_lantern.is_some();
+
+        // 2a. Silky tapered optical projection laser beams from the ground projector lens to each piece
+        for beam in show.directed_beams() {
+            let a8 = (beam.intensity * 215.0).round() as u32;
+            if a8 > 8 {
+                if use_glow_shader {
+                    // Draw beam from scanning point (`to` = bright head) back to lens (`from` = tail)
+                    push_gl_ribbon(
+                        &mut self.additive_particle_bytes,
+                        cam,
+                        cam_right,
+                        beam.to,
+                        beam.from,
+                        0.15,
+                        UV_STREAK,
+                        (a8 << 24) | beam.rgb,
+                    );
+                    // Bright little glowing tip star right at the scanning point!
+                    push_gl_billboard(
+                        &mut self.additive_particle_bytes,
+                        cam,
+                        beam.to,
+                        cam_right,
+                        cam_up,
+                        0.32,
+                        0.32,
+                        UV_STAR,
+                        (a8 << 24) | 0xFF_F8D4,
+                    );
+                } else {
+                    push_fallback_ribbon(
+                        &mut self.fallback_quads,
+                        cam,
+                        cam_right,
+                        beam.to,
+                        beam.from,
+                        0.06,
+                        (a8 << 24) | beam.rgb,
+                    );
+                }
+            }
         }
 
-        // Live physics particles
+        // 2b. Fine converging stage-1 stardust orbs & 4-point star sparkles
+        self.gather_scratch.clear();
+        show.gathering_particles(&mut self.gather_scratch);
+        for &(pos, size, argb, is_star) in &self.gather_scratch {
+            if use_glow_shader {
+                let uv_v = if is_star { UV_STAR } else { UV_ORB };
+                let r = size * 1.95;
+                push_gl_billboard(
+                    &mut self.additive_particle_bytes,
+                    cam,
+                    pos,
+                    cam_right,
+                    cam_up,
+                    r,
+                    r,
+                    uv_v,
+                    argb,
+                );
+            } else {
+                push_fallback_billboard(
+                    &mut self.fallback_quads,
+                    pos,
+                    cam_right,
+                    cam_up,
+                    size * 0.7,
+                    size * 0.7,
+                    argb,
+                );
+            }
+        }
+
+        // 2c. Live physics particles
         for p in &show.particles {
             let life_t = (p.age / p.max_age).clamp(0.0, 1.0);
             match p.kind {
                 ParticleKind::Lantern => {
-                    // Three-tier warm glowing Kongming lantern (amber crown, golden body, white flame)
                     let fade = if life_t < 0.14 {
                         life_t / 0.14
                     } else if life_t > 0.84 {
@@ -338,134 +433,215 @@ impl RenderState {
                     } else {
                         1.0
                     };
-                    let a_halo = (fade * 85.0).round() as u32;
-                    let a_body = (fade * 215.0).round() as u32;
-                    let a_core = (fade * 255.0).round() as u32;
-                    if a_body > 8 {
-                        // Soft warm atmospheric halo
-                        push_billboard(
-                            &mut self.world_quads,
-                            p.pos,
-                            cam_right,
-                            [0.0, 1.0, 0.0],
-                            p.size * 1.15,
-                            p.size * 1.45,
-                            (a_halo << 24) | 0xFF_8C38,
-                        );
-                        // Upper warm crimson-orange lantern dome
-                        push_billboard(
-                            &mut self.world_quads,
-                            [p.pos[0], p.pos[1] + f64::from(p.size * 0.18), p.pos[2]],
-                            cam_right,
-                            [0.0, 1.0, 0.0],
-                            p.size * 0.52,
-                            p.size * 0.62,
-                            (a_body << 24) | 0xE8_581E,
-                        );
-                        // Lower glowing amber belly
-                        push_billboard(
-                            &mut self.world_quads,
-                            [p.pos[0], p.pos[1] - f64::from(p.size * 0.12), p.pos[2]],
-                            cam_right,
-                            [0.0, 1.0, 0.0],
-                            p.size * 0.44,
-                            p.size * 0.45,
-                            (a_body << 24) | 0xFF_B44A,
-                        );
-                        // Incandescent flame wick at bottom
-                        push_billboard(
-                            &mut self.world_quads,
-                            [p.pos[0], p.pos[1] - f64::from(p.size * 0.30), p.pos[2]],
-                            cam_right,
-                            [0.0, 1.0, 0.0],
-                            p.size * 0.22,
-                            p.size * 0.24,
-                            (a_core << 24) | 0xFF_FAE0,
-                        );
+                    let a8 = (fade * 242.0).round() as u32;
+                    if a8 > 8 {
+                        if use_lantern_shader {
+                            push_gl_billboard(
+                                &mut self.lantern_particle_bytes,
+                                cam,
+                                p.pos,
+                                cam_right,
+                                [0.0, 1.0, 0.0],
+                                p.size * 0.92,
+                                p.size * 1.15,
+                                UV_LANTERN,
+                                (a8 << 24) | p.rgb,
+                            );
+                        } else {
+                            push_fallback_billboard(
+                                &mut self.fallback_quads,
+                                p.pos,
+                                cam_right,
+                                [0.0, 1.0, 0.0],
+                                p.size * 0.4,
+                                p.size * 0.55,
+                                (a8 << 24) | 0xFF_A240,
+                            );
+                        }
                     }
                 }
                 ParticleKind::FireworkRocket | ParticleKind::BeamTrail => {
-                    let fade = (1.0 - life_t * 0.85).clamp(0.0, 1.0);
-                    let a8 = (fade * 245.0).round() as u32;
+                    let fade = (1.0 - life_t * 0.82).clamp(0.0, 1.0);
+                    let a8 = (fade * 242.0).round() as u32;
                     if a8 > 8 {
-                        push_velocity_streak(
-                            &mut self.world_quads,
-                            cam,
-                            cam_right,
-                            p.pos,
-                            p.vel,
-                            p.size * 0.42,
-                            0.08,
-                            0.25,
-                            1.15,
-                            (a8 << 24) | p.rgb,
-                        );
+                        let tail = velocity_tail(p.pos, p.vel, 0.085, 0.28, 1.35);
+                        if use_glow_shader {
+                            push_gl_ribbon(
+                                &mut self.additive_particle_bytes,
+                                cam,
+                                cam_right,
+                                p.pos,
+                                tail,
+                                p.size * 1.15,
+                                UV_STREAK,
+                                (a8 << 24) | p.rgb,
+                            );
+                        } else {
+                            push_fallback_ribbon(
+                                &mut self.fallback_quads,
+                                cam,
+                                cam_right,
+                                p.pos,
+                                tail,
+                                p.size * 0.35,
+                                (a8 << 24) | p.rgb,
+                            );
+                        }
                     }
                 }
                 ParticleKind::FireworkStreak => {
-                    // Slender weeping-willow firework ray with twinkling tail spark!
                     let fade = (1.0 - life_t * life_t).clamp(0.0, 1.0);
-                    let twinkle = if life_t > 0.62 {
-                        ((p.age * 28.0).sin() * 0.5 + 0.5) * 0.75 + 0.25
+                    let twinkle = if life_t > 0.60 {
+                        ((p.age * 28.0).sin() * 0.5 + 0.5) * 0.72 + 0.28
                     } else {
                         1.0
                     };
                     let a8 = (fade * twinkle * 248.0).round() as u32;
                     if a8 > 8 {
-                        push_velocity_streak(
-                            &mut self.world_quads,
-                            cam,
-                            cam_right,
-                            p.pos,
-                            p.vel,
-                            p.size * 0.42,
-                            0.16,
-                            0.35,
-                            1.85,
-                            (a8 << 24) | p.rgb,
-                        );
+                        let tail = velocity_tail(p.pos, p.vel, 0.17, 0.42, 2.25);
+                        if use_glow_shader {
+                            push_gl_ribbon(
+                                &mut self.additive_particle_bytes,
+                                cam,
+                                cam_right,
+                                p.pos,
+                                tail,
+                                p.size * 1.15,
+                                UV_STREAK,
+                                (a8 << 24) | p.rgb,
+                            );
+                        } else {
+                            push_fallback_ribbon(
+                                &mut self.fallback_quads,
+                                cam,
+                                cam_right,
+                                p.pos,
+                                tail,
+                                p.size * 0.35,
+                                (a8 << 24) | p.rgb,
+                            );
+                        }
                     }
                 }
                 ParticleKind::GoldWaterfall => {
                     let fade = (1.0 - life_t).clamp(0.0, 1.0);
-                    let a8 = (fade * 240.0).round() as u32;
+                    let a8 = (fade * 232.0).round() as u32;
                     if a8 > 8 {
-                        // Elongated vertical golden starlight droplets
-                        push_velocity_streak(
-                            &mut self.world_quads,
-                            cam,
-                            cam_right,
-                            p.pos,
-                            p.vel,
-                            p.size * 0.52,
-                            0.11,
-                            0.16,
-                            0.78,
-                            (a8 << 24) | p.rgb,
-                        );
+                        let tail = velocity_tail(p.pos, p.vel, 0.13, 0.24, 1.05);
+                        if use_glow_shader {
+                            push_gl_ribbon(
+                                &mut self.additive_particle_bytes,
+                                cam,
+                                cam_right,
+                                p.pos,
+                                tail,
+                                p.size * 1.25,
+                                UV_STREAK,
+                                (a8 << 24) | p.rgb,
+                            );
+                        } else {
+                            push_fallback_ribbon(
+                                &mut self.fallback_quads,
+                                cam,
+                                cam_right,
+                                p.pos,
+                                tail,
+                                p.size * 0.4,
+                                (a8 << 24) | p.rgb,
+                            );
+                        }
+                    }
+                }
+                ParticleKind::StarSpark => {
+                    let fade = (1.0 - life_t).clamp(0.0, 1.0);
+                    let twinkle = ((p.age * 16.0).sin() * 0.25 + 0.75).clamp(0.4, 1.0);
+                    let a8 = (fade * twinkle * 248.0).round() as u32;
+                    if a8 > 8 {
+                        let sz = p.size * (0.75 + 0.55 * fade) * 1.9;
+                        if use_glow_shader {
+                            push_gl_billboard(
+                                &mut self.additive_particle_bytes,
+                                cam,
+                                p.pos,
+                                cam_right,
+                                cam_up,
+                                sz,
+                                sz,
+                                UV_STAR,
+                                (a8 << 24) | p.rgb,
+                            );
+                        } else {
+                            push_fallback_billboard(
+                                &mut self.fallback_quads,
+                                p.pos,
+                                cam_right,
+                                cam_up,
+                                p.size * 0.7,
+                                p.size * 0.7,
+                                (a8 << 24) | p.rgb,
+                            );
+                        }
                     }
                 }
                 ParticleKind::Spark => {
                     let fade = (1.0 - life_t).clamp(0.0, 1.0);
-                    let a8 = (fade * 240.0).round() as u32;
+                    let a8 = (fade * 238.0).round() as u32;
                     if a8 > 8 {
-                        let sz = p.size * (0.55 + 0.45 * fade);
-                        push_billboard(
-                            &mut self.world_quads,
-                            p.pos,
-                            cam_right,
-                            cam_up,
-                            sz,
-                            sz,
-                            (a8 << 24) | p.rgb,
-                        );
+                        let sz = p.size * (0.65 + 0.45 * fade) * 1.9;
+                        if use_glow_shader {
+                            push_gl_billboard(
+                                &mut self.additive_particle_bytes,
+                                cam,
+                                p.pos,
+                                cam_right,
+                                cam_up,
+                                sz,
+                                sz,
+                                UV_ORB,
+                                (a8 << 24) | p.rgb,
+                            );
+                        } else {
+                            push_fallback_billboard(
+                                &mut self.fallback_quads,
+                                p.pos,
+                                cam_right,
+                                cam_up,
+                                p.size * 0.7,
+                                p.size * 0.7,
+                                (a8 << 24) | p.rgb,
+                            );
+                        }
                     }
                 }
             }
         }
 
-        if !self.world_quads.is_empty() {
-            let _ = draw.quads(&self.world_quads);
+        if let Some(pipe) = self.pipelines.soft_lantern {
+            let vcount = (self.lantern_particle_bytes.len() / 24) as u32;
+            if vcount >= 4 {
+                let _ = draw.draw_vertices(
+                    pipe,
+                    &[&self.lantern_particle_bytes],
+                    None,
+                    MeshDraw::vertices(0..vcount),
+                    &DrawBindings::default(),
+                );
+            }
+        }
+        if let Some(pipe) = self.pipelines.glow_particle {
+            let vcount = (self.additive_particle_bytes.len() / 24) as u32;
+            if vcount >= 4 {
+                let _ = draw.draw_vertices(
+                    pipe,
+                    &[&self.additive_particle_bytes],
+                    None,
+                    MeshDraw::vertices(0..vcount),
+                    &DrawBindings::default(),
+                );
+            }
+        }
+        if !self.fallback_quads.is_empty() {
+            let _ = draw.quads(&self.fallback_quads);
         }
 
         // 3. Glowing 3D floating sky subtitle / synchronized LRC lyric underneath the sky canvas!
@@ -480,7 +656,6 @@ impl RenderState {
                 show.canvas_center[2] - f64::from(show.up_axis[2] * sub_offset_down),
             ];
             let scale = (show.cell_w * 0.036).clamp(0.08, 0.24);
-            // Row-major 3x4 pose: x = right * scale, y = -up * scale (font y-down), z = -forward (reads from viewer side).
             let r = show.right_axis;
             let u = show.up_axis;
             let f = show.forward_axis;
@@ -510,6 +685,170 @@ impl RenderState {
             }
         }
     }
+}
+
+fn push_quad_bytes(buf: &mut Vec<u8>, verts: [([f32; 3], [f32; 2]); 4], color: [u8; 4]) {
+    for (pos, tex) in verts {
+        buf.extend_from_slice(&pos[0].to_le_bytes());
+        buf.extend_from_slice(&pos[1].to_le_bytes());
+        buf.extend_from_slice(&pos[2].to_le_bytes());
+        buf.extend_from_slice(&tex[0].to_le_bytes());
+        buf.extend_from_slice(&tex[1].to_le_bytes());
+        buf.extend_from_slice(&color);
+    }
+}
+
+fn argb_to_rgba_bytes(argb: u32) -> [u8; 4] {
+    [
+        ((argb >> 16) & 0xFF) as u8,
+        ((argb >> 8) & 0xFF) as u8,
+        (argb & 0xFF) as u8,
+        ((argb >> 24) & 0xFF) as u8,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gl_billboard(
+    buf: &mut Vec<u8>,
+    cam: [f64; 3],
+    center: [f64; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    half_w: f32,
+    half_h: f32,
+    v_range: [f32; 2],
+    argb: u32,
+) {
+    let cx = center[0] - cam[0];
+    let cy = center[1] - cam[1];
+    let cz = center[2] - cam[2];
+    let rx = f64::from(right[0] * half_w);
+    let ry = f64::from(right[1] * half_w);
+    let rz = f64::from(right[2] * half_w);
+    let ux = f64::from(up[0] * half_h);
+    let uy = f64::from(up[1] * half_h);
+    let uz = f64::from(up[2] * half_h);
+    let [v0, v1] = v_range;
+    let color = argb_to_rgba_bytes(argb);
+    let verts = [
+        (
+            [
+                (cx - rx + ux) as f32,
+                (cy - ry + uy) as f32,
+                (cz - rz + uz) as f32,
+            ],
+            [0.0, v0],
+        ),
+        (
+            [
+                (cx - rx - ux) as f32,
+                (cy - ry - uy) as f32,
+                (cz - rz - uz) as f32,
+            ],
+            [0.0, v1],
+        ),
+        (
+            [
+                (cx + rx - ux) as f32,
+                (cy + ry - uy) as f32,
+                (cz + rz - uz) as f32,
+            ],
+            [1.0, v1],
+        ),
+        (
+            [
+                (cx + rx + ux) as f32,
+                (cy + ry + uy) as f32,
+                (cz + rz + uz) as f32,
+            ],
+            [1.0, v0],
+        ),
+    ];
+    push_quad_bytes(buf, verts, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gl_ribbon(
+    buf: &mut Vec<u8>,
+    cam: [f64; 3],
+    cam_right: [f32; 3],
+    head: [f64; 3],
+    tail: [f64; 3],
+    half_width: f32,
+    v_range: [f32; 2],
+    argb: u32,
+) {
+    let dir = [
+        (head[0] - tail[0]) as f32,
+        (head[1] - tail[1]) as f32,
+        (head[2] - tail[2]) as f32,
+    ];
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if len < 0.005 {
+        return;
+    }
+    let ndir = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let mid = [
+        (head[0] + tail[0]) * 0.5,
+        (head[1] + tail[1]) * 0.5,
+        (head[2] + tail[2]) * 0.5,
+    ];
+    let view_dir = [
+        (cam[0] - mid[0]) as f32,
+        (cam[1] - mid[1]) as f32,
+        (cam[2] - mid[2]) as f32,
+    ];
+    let side = normalize_or(cross(ndir, view_dir), cam_right);
+    let sx = f64::from(side[0] * half_width);
+    let sy = f64::from(side[1] * half_width);
+    let sz = f64::from(side[2] * half_width);
+
+    let hx = head[0] - cam[0];
+    let hy = head[1] - cam[1];
+    let hz = head[2] - cam[2];
+    let tx = tail[0] - cam[0];
+    let ty = tail[1] - cam[1];
+    let tz = tail[2] - cam[2];
+
+    let [v0, v1] = v_range;
+    let color = argb_to_rgba_bytes(argb);
+    let verts = [
+        (
+            [(hx - sx) as f32, (hy - sy) as f32, (hz - sz) as f32],
+            [0.0, v0],
+        ),
+        (
+            [(tx - sx) as f32, (ty - sy) as f32, (tz - sz) as f32],
+            [0.0, v1],
+        ),
+        (
+            [(tx + sx) as f32, (ty + sy) as f32, (tz + sz) as f32],
+            [1.0, v1],
+        ),
+        (
+            [(hx + sx) as f32, (hy + sy) as f32, (hz + sz) as f32],
+            [1.0, v0],
+        ),
+    ];
+    push_quad_bytes(buf, verts, color);
+}
+
+fn velocity_tail(
+    pos: [f64; 3],
+    vel: [f32; 3],
+    len_factor: f32,
+    min_len: f32,
+    max_len: f32,
+) -> [f64; 3] {
+    let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
+        .sqrt()
+        .max(0.05);
+    let tail_len = (speed * len_factor).clamp(min_len, max_len);
+    [
+        pos[0] - f64::from(vel[0] / speed * tail_len),
+        pos[1] - f64::from(vel[1] / speed * tail_len),
+        pos[2] - f64::from(vel[2] / speed * tail_len),
+    ]
 }
 
 fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPose) {
@@ -564,14 +903,7 @@ fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPo
             [1.0, 0.0],
         ),
     ];
-    for (pos, tex) in verts {
-        buf.extend_from_slice(&pos[0].to_le_bytes());
-        buf.extend_from_slice(&pos[1].to_le_bytes());
-        buf.extend_from_slice(&pos[2].to_le_bytes());
-        buf.extend_from_slice(&tex[0].to_le_bytes());
-        buf.extend_from_slice(&tex[1].to_le_bytes());
-        buf.extend_from_slice(&color);
-    }
+    push_quad_bytes(buf, verts, color);
 }
 
 fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, uv: [f32; 4]) {
@@ -627,28 +959,12 @@ fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, 
             [u1, v0],
         ),
     ];
-
-    for (pos, tex) in verts {
-        buf.extend_from_slice(&pos[0].to_le_bytes());
-        buf.extend_from_slice(&pos[1].to_le_bytes());
-        buf.extend_from_slice(&pos[2].to_le_bytes());
-        buf.extend_from_slice(&tex[0].to_le_bytes());
-        buf.extend_from_slice(&tex[1].to_le_bytes());
-        buf.extend_from_slice(&color);
-    }
+    push_quad_bytes(buf, verts, color);
 
     if pose.flash > 0.05 {
-        let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.72) * 175.0).round() as u8;
+        let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.55) * 140.0).round() as u8;
         if glow_a > 6 {
-            let glow_color = [225u8, 246u8, 255u8, glow_a];
-            for (pos, tex) in verts {
-                buf.extend_from_slice(&pos[0].to_le_bytes());
-                buf.extend_from_slice(&pos[1].to_le_bytes());
-                buf.extend_from_slice(&pos[2].to_le_bytes());
-                buf.extend_from_slice(&tex[0].to_le_bytes());
-                buf.extend_from_slice(&tex[1].to_le_bytes());
-                buf.extend_from_slice(&glow_color);
-            }
+            push_quad_bytes(buf, verts, [235u8, 248u8, 255u8, glow_a]);
         }
     }
 }
@@ -690,61 +1006,52 @@ fn push_fallback_mosaic_piece(out: &mut Vec<WorldQuad>, show: &ActiveShow, pose:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_velocity_streak(
+fn push_fallback_ribbon(
     out: &mut Vec<WorldQuad>,
     cam: [f64; 3],
     cam_right: [f32; 3],
-    pos: [f64; 3],
-    vel: [f32; 3],
+    head: [f64; 3],
+    tail: [f64; 3],
     half_width: f32,
-    len_factor: f32,
-    min_len: f32,
-    max_len: f32,
     argb: u32,
 ) {
-    let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
-        .sqrt()
-        .max(0.05);
-    let dir = [vel[0] / speed, vel[1] / speed, vel[2] / speed];
-    let tail_len = (speed * len_factor).clamp(min_len, max_len);
+    let dir = [
+        (head[0] - tail[0]) as f32,
+        (head[1] - tail[1]) as f32,
+        (head[2] - tail[2]) as f32,
+    ];
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if len < 0.005 {
+        return;
+    }
+    let ndir = [dir[0] / len, dir[1] / len, dir[2] / len];
     let view_dir = [
-        (cam[0] - pos[0]) as f32,
-        (cam[1] - pos[1]) as f32,
-        (cam[2] - pos[2]) as f32,
+        (cam[0] - head[0]) as f32,
+        (cam[1] - head[1]) as f32,
+        (cam[2] - head[2]) as f32,
     ];
-    let side = normalize_or(cross(dir, view_dir), cam_right);
-    let tail = [
-        pos[0] - f64::from(dir[0] * tail_len),
-        pos[1] - f64::from(dir[1] * tail_len),
-        pos[2] - f64::from(dir[2] * tail_len),
-    ];
+    let side = normalize_or(cross(ndir, view_dir), cam_right);
+    let sx = f64::from(side[0] * half_width);
+    let sy = f64::from(side[1] * half_width);
+    let sz = f64::from(side[2] * half_width);
     let corners = [
+        [head[0] - sx, head[1] - sy, head[2] - sz],
         [
-            pos[0] - f64::from(side[0] * half_width),
-            pos[1] - f64::from(side[1] * half_width),
-            pos[2] - f64::from(side[2] * half_width),
+            tail[0] - sx * 0.25,
+            tail[1] - sy * 0.25,
+            tail[2] - sz * 0.25,
         ],
         [
-            tail[0] - f64::from(side[0] * half_width * 0.25),
-            tail[1] - f64::from(side[1] * half_width * 0.25),
-            tail[2] - f64::from(side[2] * half_width * 0.25),
+            tail[0] + sx * 0.25,
+            tail[1] + sy * 0.25,
+            tail[2] + sz * 0.25,
         ],
-        [
-            tail[0] + f64::from(side[0] * half_width * 0.25),
-            tail[1] + f64::from(side[1] * half_width * 0.25),
-            tail[2] + f64::from(side[2] * half_width * 0.25),
-        ],
-        [
-            pos[0] + f64::from(side[0] * half_width),
-            pos[1] + f64::from(side[1] * half_width),
-            pos[2] + f64::from(side[2] * half_width),
-        ],
+        [head[0] + sx, head[1] + sy, head[2] + sz],
     ];
     out.push(WorldQuad::new(corners, argb, WorldDepth::Tested));
 }
 
-fn push_billboard(
+fn push_fallback_billboard(
     out: &mut Vec<WorldQuad>,
     center: [f64; 3],
     right: [f32; 3],
@@ -784,22 +1091,16 @@ fn push_billboard(
     out.push(WorldQuad::new(corners, argb, WorldDepth::Tested));
 }
 
-fn brighten_rgb(rgb: u32) -> u32 {
-    let r = (((rgb >> 16) & 0xFF) + 90).min(255);
-    let g = (((rgb >> 8) & 0xFF) + 90).min(255);
-    let b = ((rgb & 0xFF) + 90).min(255);
-    (r << 16) | (g << 8) | b
-}
-
 fn camera_billboard_axes(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3]) {
     let yaw = yaw_deg.to_radians();
     let pitch = pitch_deg.to_radians();
-    let right = [-yaw.cos(), 0.0, -yaw.sin()];
-    let up = [
-        -yaw.sin() * pitch.sin(),
-        pitch.cos(),
-        yaw.cos() * pitch.sin(),
+    let fwd = [
+        -yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+        yaw.cos() * pitch.cos(),
     ];
+    let right = normalize_or([-yaw.cos(), 0.0, -yaw.sin()], [1.0, 0.0, 0.0]);
+    let up = normalize_or(cross(right, fwd), [0.0, 1.0, 0.0]);
     (right, up)
 }
 
@@ -813,7 +1114,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-4 {
+    if len > 1e-5 {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
         fallback

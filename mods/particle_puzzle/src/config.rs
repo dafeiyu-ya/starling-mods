@@ -109,8 +109,8 @@ impl ShaderProfile {
     pub fn label(self) -> &'static str {
         match self {
             Self::Standard => "原版标准",
-            Self::Vivid => "光影鲜艳",
-            Self::Bloom => "夜空泛光",
+            Self::Vivid => "光影清透",
+            Self::Bloom => "夜空柔光",
         }
     }
 }
