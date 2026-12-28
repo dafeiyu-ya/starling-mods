@@ -1,0 +1,6 @@
+/dist/
+/target/
+.sunrise/
+__pycache__/
+*.pyc
+*.smod

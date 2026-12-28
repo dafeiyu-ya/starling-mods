@@ -1,0 +1,13 @@
+[package]
+name = "mod-particle-puzzle"
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Shield-1.0.0"
+description = "Particle Puzzle Projector mod for Starling/Sunrise: jigsaw sky projection with 3-stage particle assembly, block settings UI and redstone trigger."
+
+[dependencies]
+sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"

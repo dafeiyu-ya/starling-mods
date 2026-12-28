@@ -1,0 +1,37 @@
+name: pack-mods
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate and pack all .smod packages
+        run: python3 scripts/pack_smod.py --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starling-mods-smod
+          path: dist/*.smod
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.smod \
+            --title "Starling Mods $GITHUB_REF_NAME" \
+            --generate-notes \
+            --latest
