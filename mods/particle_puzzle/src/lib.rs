@@ -603,7 +603,7 @@ impl Hooks for ParticlePuzzleMod {
         };
         if let Ok(id) = Identifier::parse(PROJECTOR_BLOCK_ID)
             && let Some(key) = base_host.item_key(&id)
-            && let Ok(stack) = ItemStack::new(key, 1)
+            && let Some(stack) = ItemStack::new(key, 1)
         {
             let _ = event.output.insert(
                 CreativeTabPlacement::Last,
