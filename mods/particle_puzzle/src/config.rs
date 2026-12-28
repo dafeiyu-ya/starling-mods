@@ -90,6 +90,73 @@ impl TiltPreset {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchStyle {
+    #[default]
+    Firework,
+    Beam,
+}
+
+impl LaunchStyle {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Firework => Self::Beam,
+            Self::Beam => Self::Firework,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Firework => "烟花绽放",
+            Self::Beam => "星盘光束",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrightnessPreset {
+    Soft,
+    #[default]
+    Balanced,
+    Bright,
+}
+
+impl BrightnessPreset {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Soft => Self::Balanced,
+            Self::Balanced => Self::Bright,
+            Self::Bright => Self::Soft,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "柔和(防过曝)",
+            Self::Balanced => "光影适中",
+            Self::Bright => "夜空明亮",
+        }
+    }
+
+    /// Linear exposure-compensation gain written into vertexColor.rgb when a shader pack is active.
+    pub fn shader_pack_rgb_u8(self) -> u8 {
+        match self {
+            Self::Soft => 46,     // ~0.18 linear (strong night auto-exposure shaders)
+            Self::Balanced => 77, // ~0.30 linear (balanced Photon/BSL/Complementary)
+            Self::Bright => 128,  // ~0.50 linear (daytime or dark shaders)
+        }
+    }
+
+    /// Faithful sRGB vertexColor.rgb gain when NO shader pack is active.
+    pub fn vanilla_rgb_u8(self) -> u8 {
+        match self {
+            Self::Soft => 205,
+            Self::Balanced => 242,
+            Self::Bright => 255,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShaderProfile {
     Standard,
     #[default]
@@ -194,6 +261,8 @@ pub struct ProjectorConfig {
     pub forward_offset: f32,
     pub facing: FacingMode,
     pub tilt: TiltPreset,
+    pub launch_style: LaunchStyle,
+    pub brightness: BrightnessPreset,
     pub shader_profile: ShaderProfile,
     pub play_mode: PlayMode,
     pub duration: DurationPreset,
@@ -219,6 +288,8 @@ impl Default for ProjectorConfig {
             forward_offset: 14.0,
             facing: FacingMode::AutoPlayer,
             tilt: TiltPreset::Slight,
+            launch_style: LaunchStyle::Firework,
+            brightness: BrightnessPreset::Balanced,
             shader_profile: ShaderProfile::Vivid,
             play_mode: PlayMode::Single,
             duration: DurationPreset::Standard,
@@ -235,6 +306,7 @@ impl Default for ProjectorConfig {
 }
 
 impl ProjectorConfig {
+    #[allow(dead_code)]
     pub fn cycle_grid(&mut self) {
         let cur = (self.cols, self.rows);
         let idx = GRID_PRESETS
@@ -246,6 +318,7 @@ impl ProjectorConfig {
         self.rows = r;
     }
 
+    #[allow(dead_code)]
     pub fn grid_label(&self) -> String {
         format!(
             "{}×{} ({}块)",
@@ -257,20 +330,32 @@ impl ProjectorConfig {
 
     pub fn cycle_music_volume(&mut self) {
         self.music_volume = match self.music_volume {
-            0..=55 => 80,
+            0 => 50,
+            1..=55 => 80,
             56..=85 => 100,
-            _ => 50,
+            _ => 0,
         };
     }
 
+    pub fn volume_label(&self) -> String {
+        if self.music_volume == 0 {
+            "静音".to_owned()
+        } else {
+            format!("{}%", self.music_volume)
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn adjust_width(&mut self, delta: f32) {
         self.width_blocks = (self.width_blocks + delta).clamp(6.0, 48.0);
     }
 
+    #[allow(dead_code)]
     pub fn adjust_height(&mut self, delta: f32) {
         self.height_offset = (self.height_offset + delta).clamp(4.0, 60.0);
     }
 
+    #[allow(dead_code)]
     pub fn adjust_distance(&mut self, delta: f32) {
         self.forward_offset = (self.forward_offset + delta).clamp(0.0, 40.0);
     }

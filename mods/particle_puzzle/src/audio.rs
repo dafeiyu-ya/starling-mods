@@ -58,7 +58,7 @@ pub fn start_music(
     music_key: &str,
     volume_percent: u8,
 ) -> Result<Option<ActiveMusic>, String> {
-    if music_key.is_empty() || music_key == MUSIC_NONE {
+    if music_key.is_empty() || music_key == MUSIC_NONE || volume_percent == 0 {
         return Ok(None);
     }
     let gain = (f32::from(volume_percent.clamp(10, 100)) / 100.0).clamp(0.1, 1.0);

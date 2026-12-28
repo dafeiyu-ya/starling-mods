@@ -336,8 +336,9 @@ pub fn bake_puzzle(
                 0xFF_E288
             };
 
-            // Sample interior points for stage-1 particle convergence & stage-4 dissolve.
-            let sample_grid = 11u32;
+            // High-density pixel-accurate interior samples so firework/stardust particles genuinely
+            // coalesce into a recognizable jigsaw silhouette before crystallizing into the piece!
+            let sample_grid = 15u32;
             let mut samples = Vec::with_capacity((sample_grid * sample_grid) as usize);
             let mut fallback_cells = Vec::with_capacity((sample_grid * sample_grid) as usize);
             let step = span / sample_grid as f32;

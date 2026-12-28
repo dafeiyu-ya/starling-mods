@@ -1,22 +1,36 @@
-//! Fluid, continuous piece-by-piece sky jigsaw animation (`v0.3.1`):
-//! 0) Directed Optical Launch: silky laser beams & fine light comets fire directly from the ground
-//!    projector lens to each piece's floating staging position in a smooth flowing wave.
-//! 1) Fine Stardust Sketching: beam scan point sweeps gracefully across each piece while delicate
-//!    circular stardust orbs & 4-point star sparkles spiral inward to condense the jigsaw piece,
-//!    trailing slender golden starlight waterfalls below.
-//! 2) Continuous Piece-by-Piece Glide: after a brief 3D hover beat, each piece glides along a
-//!    smooth S-curve arc straight into its final canvas slot—one right after another like flowing
-//!    light, with zero jarring big-chunk breaks!
-//! 3) Showcase & Slideshow: seamless seam fade-out, shader-calibrated clear colors, glowing 3D
-//!    sky subtitles/LRC lyrics, silky weeping-willow fireworks, warm rounded Kongming lanterns,
-//!    and slideshow progression or stardust dissolve.
+//! Cinematic particle-coalescing sky jigsaw animation (`v0.4.0`):
+//! - **Smart organic randomness**: automatically picks harmonious sky altitude, distance, gentle
+//!   tilt, slight yaw variation, aspect-matched jigsaw grid, and 1 of 4 flowing wave patterns each
+//!   time — no manual spatial sliders needed!
+//! - **Two launch styles**:
+//!   - `LaunchStyle::Firework` (default): nearby ground firework rockets launch around the player,
+//!     explode high in the night sky into ~170 vivid glowing sparks, and those exact exploded
+//!     firework particles stream magnetically inward to **coalesce into each jigsaw piece**!
+//!   - `LaunchStyle::Beam`: projector fires silky optical laser beams up into the sky, sketching
+//!     and coalescing dense pixel-colored stardust directly into each jigsaw piece.
+//! - **True particle crystallization**: solid jigsaw pieces stay hidden (`alpha = 0`) while the
+//!   ~170 pixel-colored particles assemble into the recognizable jigsaw silhouette, then crystallize
+//!   crisp & solid at the climax (`t = 0.80..1.00`) as the particles fuse right into the artwork!
 
 use crate::audio::AudioCue;
-use crate::config::{PlayMode, ProjectorConfig, ShaderProfile};
+use crate::config::{BrightnessPreset, LaunchStyle, PlayMode, ProjectorConfig};
 use crate::jigsaw::{BakedPuzzle, PIECE_PAD};
 use crate::subtitles::SubtitleTrack;
 
-const MAX_PARTICLES: usize = 3600;
+const MAX_PARTICLES: usize = 4400;
+
+/// Pick a fresh, aspect-harmonious jigsaw grid `(cols, rows)` automatically for each show.
+pub fn pick_random_grid(aspect: f32, seed: u64) -> (u8, u8) {
+    let mut rng = seed ^ 0xA076_1D64_78BD_642F;
+    let pick = (next_u32(&mut rng) as usize) % 3;
+    if aspect >= 1.45 {
+        [(4, 3), (5, 3), (4, 2)][pick]
+    } else if aspect <= 0.80 {
+        [(3, 4), (3, 5), (2, 4)][pick]
+    } else {
+        [(3, 3), (4, 3), (4, 4)][pick]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShowPhase {
@@ -40,14 +54,23 @@ struct PieceTrack {
     target_up: f32,
     stage_pos: [f64; 3],
     stage_rot: [f32; 3],
-    t_beam_start: f32,
-    t_gather_start: f32,
-    t_gather_end: f32,
+    /// Ground launch spot for Firework mode (nearby random position around projector/viewer).
+    launch_origin: [f64; 3],
+    /// Sky detonation center for Firework mode (right around `stage_pos`).
+    burst_pos: [f64; 3],
+    /// Bright festive tint of this piece's firework shell before transitioning into artwork colors.
+    firework_tint: u32,
+    t_launch_start: f32,
+    t_burst: f32,
+    t_coalesce_end: f32,
     t_fly_start: f32,
     t_fly_end: f32,
-    beam_burst: bool,
+    launch_cued: bool,
+    burst_cued: bool,
     snapped: bool,
-    beam_arc: [f32; 3],
+    launch_arc: [f32; 3],
+    /// Per-sample explosion/swirl vector: in Firework mode, outward burst velocity from `burst_pos`;
+    /// in Beam mode, spiral offset around `stage_pos`.
     particle_seeds: Vec<[f32; 3]>,
 }
 
@@ -57,13 +80,13 @@ pub enum ParticleKind {
     Spark,
     /// Delicate 4-point celestial star sparkle.
     StarSpark,
-    /// Tapered luminous comet/beam pulse streak.
+    /// Tapered luminous comet/beam/rocket streak.
     BeamTrail,
     /// Slender golden starlight waterfall thread.
     GoldWaterfall,
-    /// Rising firework rocket trail.
+    /// Ambient rising celebratory firework rocket.
     FireworkRocket,
-    /// Weeping-willow firework glowing streak.
+    /// Ambient weeping-willow firework glowing streak.
     FireworkStreak,
     /// Warm rounded glowing Kongming sky lantern.
     Lantern,
@@ -107,7 +130,6 @@ pub struct FullCanvasPose {
 /// Frame step outcome returned by `ActiveShow::tick`.
 pub struct TickOutcome {
     pub alive: bool,
-    /// True once a slideshow slide has finished holding and wants the next photo to launch!
     pub advance_slideshow: bool,
     pub cues: Vec<AudioCue>,
 }
@@ -123,7 +145,8 @@ pub struct ActiveShow {
     pub cell_w: f32,
     pub cell_h: f32,
     pub puzzle: BakedPuzzle,
-    pub shader_profile: ShaderProfile,
+    pub launch_style: LaunchStyle,
+    pub brightness: BrightnessPreset,
     pub play_mode: PlayMode,
     pub fireworks: bool,
     pub auto_dissolve: bool,
@@ -131,7 +154,6 @@ pub struct ActiveShow {
     pub sound_effects: bool,
     pub subtitles_enabled: bool,
     pub subtitle_track: SubtitleTrack,
-    /// Elapsed music clock (continues seamlessly across slideshow photos when music stays playing).
     pub music_clock: f32,
     pub phase: ShowPhase,
     pub elapsed: f32,
@@ -167,52 +189,92 @@ impl ActiveShow {
             f64::from(projector_pos[1]) + 1.06,
             f64::from(projector_pos[2]) + 0.5,
         ];
-        let (right_2d, fwd_2d) = cfg.facing.basis(fallback_yaw_deg);
-        let canvas_center = [
-            origin[0] + f64::from(fwd_2d[0] * cfg.forward_offset),
-            origin[1] + f64::from(cfg.height_offset),
-            origin[2] + f64::from(fwd_2d[1] * cfg.forward_offset),
-        ];
-
-        let tilt = cfg.tilt.radians();
-        let (st, ct) = tilt.sin_cos();
-        let right_axis = [right_2d[0], 0.0, right_2d[1]];
-        let up_axis = [-fwd_2d[0] * st, ct, -fwd_2d[1] * st];
-        let forward_axis = [fwd_2d[0] * ct, st, fwd_2d[1] * ct];
-
-        let total_w = cfg.width_blocks;
-        let total_h = (total_w / puzzle.aspect).clamp(4.0, 48.0);
-        let cell_w = total_w / f32::from(puzzle.cols);
-        let cell_h = total_h / f32::from(puzzle.rows);
-        let n = puzzle.pieces.len().max(1);
-        let total_dur = cfg.duration.assembly_seconds();
 
         let mut rng = 0x9E37_79B9_7F4A_7C15_u64
             ^ ((projector_pos[0] as u64).wrapping_mul(73_856_093))
             ^ ((projector_pos[2] as u64).wrapping_mul(19_349_663))
             ^ (texture_revision.wrapping_mul(0x517C_C1B7_2722_0A95));
 
-        // Continuous rhythmic bottom-to-top flowing diagonal wave so every piece connects
-        // organically to its neighbors with zero jarring big-chunk jumps!
+        // Smart automatic + organic randomized sky placement right in front of the viewer!
+        let yaw_jitter = (next_f32(&mut rng) - 0.5) * 26.0;
+        let yaw_rad = (fallback_yaw_deg + yaw_jitter).to_radians();
+        let fwd_2d = [-yaw_rad.sin(), yaw_rad.cos()];
+        let right_2d = [-fwd_2d[1], fwd_2d[0]];
+
+        let forward_offset = 14.5 + next_f32(&mut rng) * 5.0; // 14.5..19.5 blocks away
+        let height_offset = 14.5 + next_f32(&mut rng) * 5.5; // 14.5..20.0 blocks high
+        let lateral_drift = (next_f32(&mut rng) - 0.5) * 4.5;
+        let canvas_center = [
+            origin[0] + f64::from(fwd_2d[0] * forward_offset + right_2d[0] * lateral_drift),
+            origin[1] + f64::from(height_offset),
+            origin[2] + f64::from(fwd_2d[1] * forward_offset + right_2d[1] * lateral_drift),
+        ];
+
+        let tilt = (11.0 + next_f32(&mut rng) * 9.0).to_radians(); // gentle 11°..20° viewer tilt
+        let (st, ct) = tilt.sin_cos();
+        let right_axis = [right_2d[0], 0.0, right_2d[1]];
+        let up_axis = [-fwd_2d[0] * st, ct, -fwd_2d[1] * st];
+        let forward_axis = [fwd_2d[0] * ct, st, fwd_2d[1] * ct];
+
+        // Scale harmonious sky canvas width cleanly for both landscapes and portraits!
+        let base_w = 16.5 + next_f32(&mut rng) * 4.5;
+        let mut total_w = base_w;
+        let mut total_h = total_w / puzzle.aspect.max(0.25);
+        if total_h > 17.5 {
+            total_h = 17.5;
+            total_w = (total_h * puzzle.aspect).clamp(7.0, 24.0);
+        } else if total_h < 8.0 {
+            total_h = 8.0;
+            total_w = (total_h * puzzle.aspect).clamp(10.0, 26.0);
+        }
+        let cell_w = total_w / f32::from(puzzle.cols);
+        let cell_h = total_h / f32::from(puzzle.rows);
+        let n = puzzle.pieces.len().max(1);
+        let total_dur = cfg.duration.assembly_seconds();
+
+        // Randomly pick 1 of 4 graceful, continuous assembly wave orders!
+        let pattern = (next_u32(&mut rng) as usize) % 4;
+        let cx_mid = (f32::from(puzzle.cols) - 1.0) * 0.5;
+        let cy_mid = (f32::from(puzzle.rows) - 1.0) * 0.5;
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| {
             let pa = &puzzle.pieces[a];
             let pb = &puzzle.pieces[b];
-            let row_a = f32::from(puzzle.rows.saturating_sub(1 + pa.row));
-            let row_b = f32::from(puzzle.rows.saturating_sub(1 + pb.row));
-            let wave_a = row_a * 1.15 + f32::from(pa.col) * 0.42;
-            let wave_b = row_b * 1.15 + f32::from(pb.col) * 0.42;
-            wave_a
-                .partial_cmp(&wave_b)
+            let score = |col: u8, row: u8| -> f32 {
+                let c = f32::from(col);
+                let r = f32::from(row);
+                let r_bot = f32::from(puzzle.rows.saturating_sub(1 + row));
+                match pattern {
+                    0 => r_bot * 1.15 + c * 0.42, // bottom-to-top diagonal wave
+                    1 => ((c - cx_mid).hypot(r - cy_mid)) + r_bot * 0.12, // center-out bloom
+                    2 => c * 1.1 + r_bot * 0.35,  // left-to-right sweeping curtain
+                    _ => {
+                        // gentle spiral inward
+                        let ang = (r - cy_mid).atan2(c - cx_mid);
+                        let dist = (c - cx_mid).hypot(r - cy_mid);
+                        dist * 1.2 + ang * 0.35
+                    }
+                }
+            };
+            score(pa.col, pa.row)
+                .partial_cmp(&score(pb.col, pb.row))
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| pa.col.cmp(&pb.col))
         });
 
-        let beam_len = 0.68_f32;
-        let gather_len = (total_dur * 0.14).clamp(1.4, 2.6);
-        let hover_beat = 0.30_f32;
-        let fly_len = (total_dur * 0.11).clamp(0.95, 1.65);
-        let stagger_span = (total_dur - beam_len - gather_len - hover_beat - fly_len).max(2.4);
+        let is_firework = cfg.launch_style == LaunchStyle::Firework;
+        let launch_len = if is_firework { 0.85_f32 } else { 0.62_f32 };
+        let coalesce_len = if is_firework {
+            (total_dur * 0.14).clamp(1.95, 2.75)
+        } else {
+            (total_dur * 0.13).clamp(1.65, 2.45)
+        };
+        let hover_beat = 0.24_f32;
+        let fly_len = (total_dur * 0.10).clamp(0.90, 1.45);
+        let stagger_span = (total_dur - launch_len - coalesce_len - hover_beat - fly_len).max(2.6);
+
+        let firework_palette = [
+            0xFF_E278, 0xFF_96C8, 0x7A_ECFF, 0xA8_FF9E, 0xFF_B464, 0xC8_A2FF,
+        ];
 
         let mut tracks = Vec::with_capacity(n);
         let mut max_end = 0.0_f32;
@@ -226,18 +288,16 @@ impl ActiveShow {
             } else {
                 0.0
             };
-            let t_beam_start = 0.20 + frac * stagger_span;
-            let t_gather_start = t_beam_start + beam_len;
-            let t_gather_end = t_gather_start + gather_len;
-            let t_fly_start = t_gather_end + hover_beat;
+            let t_launch_start = 0.15 + frac * stagger_span;
+            let t_burst = t_launch_start + launch_len;
+            let t_coalesce_end = t_burst + coalesce_len;
+            let t_fly_start = t_coalesce_end + hover_beat;
             let t_fly_end = t_fly_start + fly_len;
             max_end = max_end.max(t_fly_end);
 
-            // Stage each piece gracefully slightly outward and forward from its own final slot
-            // so the assembly reads like an effortless, continuous blooming wave!
-            let spread_r = target_right * 1.32 + (next_f32(&mut rng) - 0.5) * cell_w * 1.25;
-            let spread_u = target_up * 1.24 + (next_f32(&mut rng) - 0.35) * cell_h * 1.35 + 1.2;
-            let spread_f = -2.2 - next_f32(&mut rng) * 4.2;
+            let spread_r = target_right * 1.28 + (next_f32(&mut rng) - 0.5) * cell_w * 1.1;
+            let spread_u = target_up * 1.18 + (next_f32(&mut rng) - 0.35) * cell_h * 1.1 + 1.0;
+            let spread_f = -1.8 - next_f32(&mut rng) * 3.8;
             let stage_pos = [
                 canvas_center[0]
                     + f64::from(
@@ -259,21 +319,56 @@ impl ActiveShow {
                     ),
             ];
             let stage_rot = [
-                (next_f32(&mut rng) - 0.5) * 0.36,
-                (next_f32(&mut rng) - 0.5) * 0.62,
-                (next_f32(&mut rng) - 0.5) * 0.38,
+                (next_f32(&mut rng) - 0.5) * 0.32,
+                (next_f32(&mut rng) - 0.5) * 0.54,
+                (next_f32(&mut rng) - 0.5) * 0.34,
             ];
 
-            let arc_side = (next_f32(&mut rng) - 0.5) * 3.6;
-            let arc_up = 1.4 + next_f32(&mut rng) * 2.8;
-            let beam_arc = [right_axis[0] * arc_side, arc_up, right_axis[2] * arc_side];
+            // Nearby random ground launch spot for Firework mode!
+            let launch_origin = if is_firework {
+                let ang = next_f32(&mut rng) * std::f32::consts::TAU;
+                let dist = 4.0 + next_f32(&mut rng) * 10.0;
+                [
+                    origin[0] + f64::from(ang.cos() * dist),
+                    origin[1] + 0.25,
+                    origin[2] + f64::from(ang.sin() * dist),
+                ]
+            } else {
+                origin
+            };
+            let burst_pos = [
+                stage_pos[0] + f64::from((next_f32(&mut rng) - 0.5) * 1.6),
+                stage_pos[1] + f64::from(0.8 + next_f32(&mut rng) * 1.6),
+                stage_pos[2] + f64::from((next_f32(&mut rng) - 0.5) * 1.6),
+            ];
+            let firework_tint =
+                firework_palette[(next_u32(&mut rng) as usize) % firework_palette.len()];
 
+            let arc_side = (next_f32(&mut rng) - 0.5) * 2.8;
+            let arc_up = 1.6 + next_f32(&mut rng) * 2.8;
+            let launch_arc = [right_axis[0] * arc_side, arc_up, right_axis[2] * arc_side];
+
+            // Generate spherical firework burst velocity vectors (Firework mode) or spiral seeds (Beam mode)
+            let burst_r = (cell_w * 0.85).clamp(2.4, 5.4);
             let mut particle_seeds = Vec::with_capacity(p.samples.len());
             for _ in 0..p.samples.len() {
-                let ang = next_f32(&mut rng) * std::f32::consts::TAU;
-                let rad = 1.0 + next_f32(&mut rng) * (total_w * 0.22).clamp(1.8, 5.2);
-                let dy = (next_f32(&mut rng) - 0.52) * 2.8;
-                particle_seeds.push([ang.cos() * rad, dy, ang.sin() * rad]);
+                if is_firework {
+                    // Uniform spherical shell + inner blossom for realistic firework detonation!
+                    let z = next_f32(&mut rng) * 2.0 - 1.0;
+                    let phi = next_f32(&mut rng) * std::f32::consts::TAU;
+                    let r_xy = (1.0 - z * z).max(0.0).sqrt();
+                    let radius = burst_r * (0.45 + next_f32(&mut rng) * 0.65);
+                    particle_seeds.push([
+                        r_xy * phi.cos() * radius,
+                        z * radius,
+                        r_xy * phi.sin() * radius,
+                    ]);
+                } else {
+                    let ang = next_f32(&mut rng) * std::f32::consts::TAU;
+                    let rad = 0.9 + next_f32(&mut rng) * (total_w * 0.20).clamp(1.8, 4.6);
+                    let dy = (next_f32(&mut rng) - 0.5) * 2.4;
+                    particle_seeds.push([ang.cos() * rad, dy, ang.sin() * rad]);
+                }
             }
 
             tracks.push(PieceTrack {
@@ -282,14 +377,18 @@ impl ActiveShow {
                 target_up,
                 stage_pos,
                 stage_rot,
-                t_beam_start,
-                t_gather_start,
-                t_gather_end,
+                launch_origin,
+                burst_pos,
+                firework_tint,
+                t_launch_start,
+                t_burst,
+                t_coalesce_end,
                 t_fly_start,
                 t_fly_end,
-                beam_burst: false,
+                launch_cued: false,
+                burst_cued: false,
                 snapped: false,
-                beam_arc,
+                launch_arc,
                 particle_seeds,
             });
         }
@@ -305,7 +404,8 @@ impl ActiveShow {
             cell_w,
             cell_h,
             puzzle,
-            shader_profile: cfg.shader_profile,
+            launch_style: cfg.launch_style,
+            brightness: cfg.brightness,
             play_mode: cfg.play_mode,
             fireworks: cfg.fireworks,
             auto_dissolve: cfg.auto_dissolve,
@@ -319,12 +419,12 @@ impl ActiveShow {
             completed_at: max_end,
             dissolve_start: 0.0,
             tracks,
-            particles: Vec::with_capacity(1400),
+            particles: Vec::with_capacity(1800),
             rng,
             launched_cue: false,
             slideshow_dispatched: false,
-            firework_cooldown: 1.5,
-            lantern_cooldown: 0.55,
+            firework_cooldown: 2.2,
+            lantern_cooldown: 0.65,
             waterfall_accum: 0.0,
             beam_accum: 0.0,
             snapped_count: 0,
@@ -332,7 +432,7 @@ impl ActiveShow {
         };
 
         if cfg.fireworks {
-            for _ in 0..10 {
+            for _ in 0..9 {
                 show.spawn_lantern(true);
             }
         }
@@ -351,13 +451,13 @@ impl ActiveShow {
             return 0.0;
         }
         let since = (self.elapsed - self.completed_at).max(0.0);
-        ease_in_out_cubic((since / 1.4).clamp(0.0, 1.0))
+        ease_in_out_cubic((since / 1.35).clamp(0.0, 1.0))
     }
 
     pub fn full_canvas_pose(&self) -> Option<FullCanvasPose> {
         let mut alpha = self.seamless_blend();
         if self.phase == ShowPhase::Dissolving {
-            let fade = (1.0 - (self.elapsed - self.dissolve_start) / 0.5).clamp(0.0, 1.0);
+            let fade = (1.0 - (self.elapsed - self.dissolve_start) / 0.45).clamp(0.0, 1.0);
             alpha = if self.seamless_finish && self.dissolve_start > self.completed_at {
                 fade
             } else {
@@ -396,9 +496,9 @@ impl ActiveShow {
                 let px = pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
                 let py = pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
                 let pz = pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
-                let spread_x = (next_f32(&mut self.rng) - 0.5) * 4.0;
+                let spread_x = (next_f32(&mut self.rng) - 0.5) * 4.2;
                 let spread_y = 0.6 + next_f32(&mut self.rng) * 3.0;
-                let spread_z = (next_f32(&mut self.rng) - 0.5) * 4.0;
+                let spread_z = (next_f32(&mut self.rng) - 0.5) * 4.2;
                 self.particles.push(LiveParticle {
                     pos: [px, py, pz],
                     vel: [spread_x, spread_y, spread_z],
@@ -406,7 +506,7 @@ impl ActiveShow {
                     drag: 0.968,
                     age: 0.0,
                     max_age: 2.2 + next_f32(&mut self.rng) * 2.2,
-                    size: (self.cell_w * 0.026).clamp(0.055, 0.13),
+                    size: (self.cell_w * 0.022).clamp(0.05, 0.115),
                     rgb: sample.rgb,
                     kind: if idx % 6 == 0 {
                         ParticleKind::StarSpark
@@ -427,7 +527,7 @@ impl ActiveShow {
 
         if !self.launched_cue {
             self.launched_cue = true;
-            if self.sound_effects {
+            if self.sound_effects && self.launch_style == LaunchStyle::Beam {
                 cues.push(AudioCue::LaunchBeam(self.origin));
             }
         }
@@ -459,17 +559,18 @@ impl ActiveShow {
         }
 
         self.beam_accum += dt;
-        let emit_beam = self.beam_accum >= 0.024;
+        let emit_beam = self.beam_accum >= 0.022;
         if emit_beam {
             self.beam_accum = 0.0;
         }
         self.waterfall_accum += dt;
-        let emit_waterfall = self.waterfall_accum >= 0.028;
+        let emit_waterfall = self.waterfall_accum >= 0.032;
         if emit_waterfall {
             self.waterfall_accum = 0.0;
         }
 
-        let mut comet_arrivals: Vec<([f64; 3], u32)> = Vec::new();
+        let is_firework = self.launch_style == LaunchStyle::Firework;
+        let mut burst_flashes: Vec<([f64; 3], u32)> = Vec::new();
         let mut directed_pulses: Vec<([f64; 3], [f32; 3], u32)> = Vec::new();
         let mut scan_sparks: Vec<([f64; 3], u32)> = Vec::new();
         let mut snap_events: Vec<([f64; 3], u32)> = Vec::new();
@@ -479,31 +580,82 @@ impl ActiveShow {
         for track in &mut self.tracks {
             let accent = self.puzzle.pieces[track.piece_idx].accent_rgb;
 
+            // Firework rocket launch sound right when this piece's firework leaves the ground!
+            if is_firework && self.elapsed >= track.t_launch_start && !track.launch_cued {
+                track.launch_cued = true;
+                if self.sound_effects {
+                    cues.push(AudioCue::FireworkLaunch(track.launch_origin));
+                }
+            }
+
+            // Rising rocket trail (Firework mode) or rising comet pulse (Beam mode)
             if emit_beam
                 && self.phase != ShowPhase::Dissolving
-                && self.elapsed >= track.t_beam_start
-                && self.elapsed < track.t_gather_start
+                && self.elapsed >= track.t_launch_start
+                && self.elapsed < track.t_burst
             {
-                let u = ((self.elapsed - track.t_beam_start)
-                    / (track.t_gather_start - track.t_beam_start))
+                let u = ((self.elapsed - track.t_launch_start)
+                    / (track.t_burst - track.t_launch_start))
                     .clamp(0.0, 1.0);
-                let (pos, tangent) =
-                    eval_beam_comet(self.origin, track.stage_pos, track.beam_arc, u);
+                let end_pt = if is_firework {
+                    track.burst_pos
+                } else {
+                    track.stage_pos
+                };
+                let (pos, tangent) = eval_launch_curve(
+                    track.launch_origin,
+                    end_pt,
+                    track.launch_arc,
+                    u,
+                    is_firework,
+                );
                 let len =
                     (tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2])
                         .sqrt()
                         .max(0.1);
                 let dir = [tangent[0] / len, tangent[1] / len, tangent[2] / len];
-                directed_pulses.push((pos, [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0], accent));
+                let trail_col = if is_firework {
+                    blend_rgb(0xFF_F0A8, track.firework_tint, 0.45)
+                } else {
+                    blend_rgb(0xFF_F0AC, accent, 0.55)
+                };
+                directed_pulses.push((
+                    pos,
+                    [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0],
+                    trail_col,
+                ));
+                if is_firework {
+                    scan_sparks.push((pos, 0xFF_E698));
+                }
             }
 
-            if emit_beam
+            // Firework detonation moment OR beam arrival burst!
+            if self.elapsed >= track.t_burst && !track.burst_cued {
+                track.burst_cued = true;
+                let center = if is_firework {
+                    track.burst_pos
+                } else {
+                    track.stage_pos
+                };
+                let burst_col = if is_firework {
+                    track.firework_tint
+                } else {
+                    accent
+                };
+                burst_flashes.push((center, burst_col));
+                if is_firework && self.sound_effects {
+                    cues.push(AudioCue::FireworkBlast(center));
+                }
+            }
+
+            // Beam mode scanning laser sparks while condensing
+            if !is_firework
+                && emit_beam
                 && self.phase != ShowPhase::Dissolving
-                && self.elapsed >= track.t_gather_start
-                && self.elapsed < track.t_gather_end
+                && self.elapsed >= track.t_burst
+                && self.elapsed < track.t_coalesce_end
             {
-                let g_t = ((self.elapsed - track.t_gather_start)
-                    / (track.t_gather_end - track.t_gather_start))
+                let g_t = ((self.elapsed - track.t_burst) / (track.t_coalesce_end - track.t_burst))
                     .clamp(0.0, 1.0);
                 let scan_pt = scan_point_on_piece(
                     track,
@@ -535,11 +687,7 @@ impl ActiveShow {
                 scan_sparks.push((scan_pt, accent));
             }
 
-            if self.elapsed >= track.t_gather_start && !track.beam_burst {
-                track.beam_burst = true;
-                comet_arrivals.push((track.stage_pos, accent));
-            }
-
+            // Piece snaps cleanly into its final canvas slot!
             if self.elapsed >= track.t_fly_end && !track.snapped {
                 track.snapped = true;
                 let target = final_slot_pos(
@@ -552,10 +700,11 @@ impl ActiveShow {
                 snap_events.push((target, accent));
             }
 
+            // Delicate golden starlight droplets beneath gliding pieces
             if emit_waterfall
                 && self.phase != ShowPhase::Dissolving
-                && self.elapsed >= track.t_gather_start
-                && self.elapsed <= track.t_fly_end + 0.15
+                && self.elapsed >= track.t_coalesce_end - 0.3
+                && self.elapsed <= track.t_fly_end + 0.12
             {
                 let pose = compute_track_pose(
                     track,
@@ -571,7 +720,7 @@ impl ActiveShow {
             }
         }
 
-        for (pos, vel, accent) in directed_pulses {
+        for (pos, vel, rgb) in directed_pulses {
             if self.particles.len() < MAX_PARTICLES {
                 self.particles.push(LiveParticle {
                     pos,
@@ -580,8 +729,8 @@ impl ActiveShow {
                     drag: 0.99,
                     age: 0.0,
                     max_age: 0.24,
-                    size: 0.085,
-                    rgb: blend_rgb(0xFF_F0AC, accent, 0.55),
+                    size: 0.09,
+                    rgb,
                     kind: ParticleKind::BeamTrail,
                 });
             }
@@ -592,21 +741,17 @@ impl ActiveShow {
                 self.particles.push(LiveParticle {
                     pos: pt,
                     vel: [
-                        (next_f32(&mut self.rng) - 0.5) * 1.8,
-                        (next_f32(&mut self.rng) - 0.35) * 1.8,
-                        (next_f32(&mut self.rng) - 0.5) * 1.8,
+                        (next_f32(&mut self.rng) - 0.5) * 1.6,
+                        (next_f32(&mut self.rng) - 0.5) * 1.4,
+                        (next_f32(&mut self.rng) - 0.5) * 1.6,
                     ],
-                    gravity: -1.1,
+                    gravity: -1.3,
                     drag: 0.94,
                     age: 0.0,
-                    max_age: 0.45 + next_f32(&mut self.rng) * 0.30,
-                    size: 0.085,
-                    rgb: if next_f32(&mut self.rng) < 0.55 {
-                        0xFF_F4BE
-                    } else {
-                        accent
-                    },
-                    kind: if next_f32(&mut self.rng) < 0.45 {
+                    max_age: 0.42 + next_f32(&mut self.rng) * 0.28,
+                    size: 0.075,
+                    rgb: accent,
+                    kind: if next_f32(&mut self.rng) < 0.4 {
                         ParticleKind::StarSpark
                     } else {
                         ParticleKind::Spark
@@ -615,13 +760,14 @@ impl ActiveShow {
             }
         }
 
-        for (pos, accent) in comet_arrivals {
-            self.spawn_ring_burst(pos, accent, 18, 2.5);
+        for (pos, tint) in burst_flashes {
+            // Crisp central starburst ring on firework detonation or beam arrival
+            self.spawn_ring_burst(pos, tint, if is_firework { 24 } else { 14 }, 3.4);
         }
 
         for (pos, accent) in snap_events {
             self.snapped_count += 1;
-            self.spawn_ring_burst(pos, accent, 28, 3.6);
+            self.spawn_ring_burst(pos, accent, 24, 3.2);
             if self.sound_effects {
                 let progress = self.snapped_count as f32 / total_snaps as f32;
                 cues.push(AudioCue::PieceSnap { pos, progress });
@@ -634,7 +780,7 @@ impl ActiveShow {
                     let ox = (next_f32(&mut self.rng) - 0.5) * self.cell_w * 0.85;
                     let oy = (next_f32(&mut self.rng) - 0.5) * self.cell_h * 0.35;
                     let oz = (next_f32(&mut self.rng) - 0.5) * 0.35;
-                    let is_gold = next_f32(&mut self.rng) < 0.80;
+                    let is_gold = next_f32(&mut self.rng) < 0.78;
                     let color = if is_gold { 0xFF_E78C } else { rgb };
                     self.particles.push(LiveParticle {
                         pos: [
@@ -645,15 +791,15 @@ impl ActiveShow {
                                 + f64::from(self.right_axis[2] * ox + self.forward_axis[2] * oz),
                         ],
                         vel: [
-                            (next_f32(&mut self.rng) - 0.5) * 0.65,
-                            -1.8 - next_f32(&mut self.rng) * 2.4,
-                            (next_f32(&mut self.rng) - 0.5) * 0.65,
+                            (next_f32(&mut self.rng) - 0.5) * 0.6,
+                            -1.7 - next_f32(&mut self.rng) * 2.2,
+                            (next_f32(&mut self.rng) - 0.5) * 0.6,
                         ],
                         gravity: -2.2,
                         drag: 0.986,
                         age: 0.0,
-                        max_age: 1.2 + next_f32(&mut self.rng) * 1.3,
-                        size: (self.cell_w * 0.022).clamp(0.048, 0.11),
+                        max_age: 1.1 + next_f32(&mut self.rng) * 1.2,
+                        size: (self.cell_w * 0.020).clamp(0.045, 0.10),
                         rgb: color,
                         kind: ParticleKind::GoldWaterfall,
                     });
@@ -661,15 +807,19 @@ impl ActiveShow {
             }
         }
 
+        // Celebratory ambient fireworks (mostly after assembly completes in Firework mode, or throughout in Beam mode)
         if self.fireworks && self.phase != ShowPhase::Dissolving {
-            self.firework_cooldown -= dt;
-            if self.firework_cooldown <= 0.0 {
-                self.firework_cooldown = 2.8 + next_f32(&mut self.rng) * 2.5;
-                self.launch_firework_rocket(&mut cues);
+            let allow_ambient_fw = !is_firework || self.phase == ShowPhase::Completed;
+            if allow_ambient_fw {
+                self.firework_cooldown -= dt;
+                if self.firework_cooldown <= 0.0 {
+                    self.firework_cooldown = 2.8 + next_f32(&mut self.rng) * 2.4;
+                    self.launch_firework_rocket(&mut cues);
+                }
             }
             self.lantern_cooldown -= dt;
             if self.lantern_cooldown <= 0.0 && self.particles.len() < MAX_PARTICLES {
-                self.lantern_cooldown = 1.15 + next_f32(&mut self.rng) * 0.95;
+                self.lantern_cooldown = 1.2 + next_f32(&mut self.rng) * 1.0;
                 self.spawn_lantern(false);
             }
         }
@@ -728,7 +878,7 @@ impl ActiveShow {
         for k in 0..count {
             let theta =
                 (k as f32 / count as f32) * std::f32::consts::TAU + next_f32(&mut self.rng) * 0.18;
-            let elev = (next_f32(&mut self.rng) - 0.5) * 0.85;
+            let elev = (next_f32(&mut self.rng) - 0.5) * 0.9;
             let speed = max_spd * (0.42 + next_f32(&mut self.rng) * 0.72);
             let is_star = k % 3 == 0;
             let rgb = if is_star { 0xFF_F7CC } else { accent_rgb };
@@ -742,11 +892,11 @@ impl ActiveShow {
                 gravity: -1.4,
                 drag: 0.945,
                 age: 0.0,
-                max_age: 0.65 + next_f32(&mut self.rng) * 0.65,
+                max_age: 0.65 + next_f32(&mut self.rng) * 0.55,
                 size: if is_star {
-                    (self.cell_w * 0.042).clamp(0.095, 0.22)
+                    (self.cell_w * 0.038).clamp(0.085, 0.20)
                 } else {
-                    (self.cell_w * 0.028).clamp(0.06, 0.14)
+                    (self.cell_w * 0.024).clamp(0.055, 0.12)
                 },
                 rgb,
                 kind: if is_star {
@@ -807,12 +957,12 @@ impl ActiveShow {
         if self.particles.len() > MAX_PARTICLES - 120 {
             return;
         }
-        for k in 0..96 {
+        for k in 0..92 {
             let z = next_f32(&mut self.rng) * 2.0 - 1.0;
             let phi = next_f32(&mut self.rng) * std::f32::consts::TAU;
             let r_xy = (1.0 - z * z).max(0.0).sqrt();
             let shell = if k % 4 == 0 { 0.60 } else { 1.0 };
-            let speed = (4.8 + next_f32(&mut self.rng) * 4.5) * shell;
+            let speed = (4.6 + next_f32(&mut self.rng) * 4.4) * shell;
             let color = if k % 5 == 0 { 0xFF_F8D6 } else { base_rgb };
             self.particles.push(LiveParticle {
                 pos: center,
@@ -824,13 +974,12 @@ impl ActiveShow {
                 gravity: -2.6,
                 drag: 0.945,
                 age: 0.0,
-                max_age: 1.7 + next_f32(&mut self.rng) * 1.1,
-                size: 0.095,
+                max_age: 1.65 + next_f32(&mut self.rng) * 1.05,
+                size: 0.09,
                 rgb: color,
                 kind: ParticleKind::FireworkStreak,
             });
         }
-        // Central delicate starburst flash
         for _ in 0..14 {
             let z = next_f32(&mut self.rng) * 2.0 - 1.0;
             let phi = next_f32(&mut self.rng) * std::f32::consts::TAU;
@@ -846,8 +995,8 @@ impl ActiveShow {
                 gravity: -0.6,
                 drag: 0.93,
                 age: 0.0,
-                max_age: 0.75 + next_f32(&mut self.rng) * 0.45,
-                size: 0.17,
+                max_age: 0.72 + next_f32(&mut self.rng) * 0.42,
+                size: 0.16,
                 rgb: 0xFF_FCE2,
                 kind: ParticleKind::StarSpark,
             });
@@ -883,32 +1032,33 @@ impl ActiveShow {
                 0.0
             },
             max_age,
-            size: 0.46 + next_f32(&mut self.rng) * 0.24,
+            size: 0.44 + next_f32(&mut self.rng) * 0.22,
             rgb: 0xFF_8C3A,
             kind: ParticleKind::Lantern,
         });
     }
 
+    /// Active optical projection laser beams (Beam mode only; Firework mode uses rising rockets!).
     pub fn directed_beams(&self) -> Vec<DirectedBeam> {
-        if self.phase == ShowPhase::Dissolving {
+        if self.phase == ShowPhase::Dissolving || self.launch_style == LaunchStyle::Firework {
             return Vec::new();
         }
         let mut out = Vec::new();
         for tr in &self.tracks {
             let accent = self.puzzle.pieces[tr.piece_idx].accent_rgb;
-            if self.elapsed >= tr.t_beam_start && self.elapsed < tr.t_gather_start {
-                let u = ((self.elapsed - tr.t_beam_start) / (tr.t_gather_start - tr.t_beam_start))
+            if self.elapsed >= tr.t_launch_start && self.elapsed < tr.t_burst {
+                let u = ((self.elapsed - tr.t_launch_start) / (tr.t_burst - tr.t_launch_start))
                     .clamp(0.0, 1.0);
-                let (head, _) = eval_beam_comet(self.origin, tr.stage_pos, tr.beam_arc, u);
+                let (head, _) =
+                    eval_launch_curve(self.origin, tr.stage_pos, tr.launch_arc, u, false);
                 out.push(DirectedBeam {
                     from: self.origin,
                     to: head,
                     rgb: accent,
                     intensity: 0.85,
                 });
-            } else if self.elapsed >= tr.t_gather_start && self.elapsed < tr.t_gather_end {
-                let g_t = ((self.elapsed - tr.t_gather_start)
-                    / (tr.t_gather_end - tr.t_gather_start))
+            } else if self.elapsed >= tr.t_burst && self.elapsed < tr.t_coalesce_end {
+                let g_t = ((self.elapsed - tr.t_burst) / (tr.t_coalesce_end - tr.t_burst))
                     .clamp(0.0, 1.0);
                 let scan_pt = scan_point_on_piece(
                     tr,
@@ -947,7 +1097,7 @@ impl ActiveShow {
 
     fn piece_poses_raw(&self, global_alpha: f32) -> Vec<PiecePose> {
         if self.phase == ShowPhase::Dissolving {
-            let fade = (1.0 - (self.elapsed - self.dissolve_start) / 0.5).clamp(0.0, 1.0);
+            let fade = (1.0 - (self.elapsed - self.dissolve_start) / 0.45).clamp(0.0, 1.0);
             if fade <= 0.01 {
                 return Vec::new();
             }
@@ -972,7 +1122,7 @@ impl ActiveShow {
         }
         let mut out = Vec::with_capacity(self.tracks.len());
         for tr in &self.tracks {
-            if self.elapsed < tr.t_gather_start {
+            if self.elapsed < tr.t_burst {
                 continue;
             }
             let mut pose = compute_track_pose(
@@ -993,20 +1143,23 @@ impl ActiveShow {
         out
     }
 
-    /// Fine converging stardust orbs `(pos, radius, argb, is_star)` for stage-1 sketching.
+    /// True particle-to-jigsaw coalescence particles `(pos, radius, argb, is_star)`!
+    /// - In **Firework mode**: explodes spherically outward from `burst_pos` (`0.0..0.32`), then
+    ///   curves magnetically inward (`0.32..0.90`) to assemble pixel-by-pixel into the jigsaw piece!
+    /// - In **Beam mode**: dense pixel-colored stardust streams inward onto exact jigsaw pixels!
     pub fn gathering_particles(&self, out: &mut Vec<([f64; 3], f32, u32, bool)>) {
         if self.phase == ShowPhase::Dissolving {
             return;
         }
-        let base_size = (self.cell_w * 0.032).clamp(0.065, 0.16);
+        let is_firework = self.launch_style == LaunchStyle::Firework;
+        let base_size = (self.cell_w * 0.025).clamp(0.055, 0.13);
+
         for tr in &self.tracks {
-            if self.elapsed < tr.t_gather_start || self.elapsed > tr.t_gather_end + 0.10 {
+            if self.elapsed < tr.t_burst || self.elapsed > tr.t_coalesce_end + 0.06 {
                 continue;
             }
-            let raw_t = ((self.elapsed - tr.t_gather_start)
-                / (tr.t_gather_end - tr.t_gather_start))
-                .clamp(0.0, 1.0);
-            let ease = ease_out_cubic(raw_t);
+            let raw_t =
+                ((self.elapsed - tr.t_burst) / (tr.t_coalesce_end - tr.t_burst)).clamp(0.0, 1.0);
             let pose = compute_track_pose(
                 tr,
                 self.elapsed,
@@ -1018,49 +1171,119 @@ impl ActiveShow {
                 self.cell_h,
             );
             let piece = &self.puzzle.pieces[tr.piece_idx];
-            let alpha_f = if raw_t < 0.14 {
-                raw_t / 0.14
-            } else if raw_t > 0.80 {
-                (1.0 - (raw_t - 0.80) / 0.20).clamp(0.0, 1.0)
+
+            // Stay super crisp & visible while coalescing, then shrink & fuse smoothly right as
+            // the solid piece crystallizes at `raw_t = 0.84..1.00`!
+            let alpha_f = if raw_t < 0.06 {
+                raw_t / 0.06
+            } else if raw_t > 0.86 {
+                (1.0 - (raw_t - 0.86) / 0.14).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let a8 = (alpha_f * 235.0).round() as u32;
+            let a8 = (alpha_f * 245.0).round() as u32;
             if a8 < 8 {
                 continue;
             }
-            let swirl = (1.0 - ease) * 3.2;
-            let (sin_s, cos_s) = swirl.sin_cos();
 
-            for (idx, (sample, seed)) in piece.samples.iter().zip(&tr.particle_seeds).enumerate() {
-                let sx = sample.local_x * self.cell_w;
-                let sy = -sample.local_y * self.cell_h;
-                let dest_x =
-                    pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
-                let dest_y =
-                    pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
-                let dest_z =
-                    pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
+            if is_firework {
+                // Phase 1 (0.00..0.32): spherical firework explosion outward from `burst_pos`
+                // Phase 2 (0.32..0.88): exploded firework sparks arc magnetically into exact pixels!
+                // Phase 3 (0.88..1.00): locked pixel cloud fuses into the solidified jigsaw piece!
+                let explode_t = (raw_t / 0.32).clamp(0.0, 1.0);
+                let bloom = ease_out_cubic(explode_t);
+                let gather_t = ((raw_t - 0.30) / 0.58).clamp(0.0, 1.0);
+                let gather = ease_in_out_cubic(gather_t);
+                let swirl = (1.0 - gather) * gather_t * 2.2;
+                let (sin_s, cos_s) = swirl.sin_cos();
+                let color_t = ((raw_t - 0.22) / 0.42).clamp(0.0, 1.0);
 
-                let rem = 1.0 - ease;
-                let rx = seed[0] * cos_s - seed[2] * sin_s;
-                let rz = seed[0] * sin_s + seed[2] * cos_s;
-                let px = dest_x + f64::from(rx * rem);
-                let py = dest_y + f64::from(seed[1] * rem);
-                let pz = dest_z + f64::from(rz * rem);
+                for (idx, (sample, burst_vec)) in
+                    piece.samples.iter().zip(&tr.particle_seeds).enumerate()
+                {
+                    let sx = sample.local_x * self.cell_w;
+                    let sy = -sample.local_y * self.cell_h;
+                    let dest = [
+                        pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy),
+                        pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy),
+                        pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy),
+                    ];
 
-                let rgb = if raw_t < 0.28 {
-                    blend_rgb(0xFF_F0AC, sample.rgb, raw_t / 0.28)
-                } else {
-                    sample.rgb
-                };
-                let is_star = idx % 7 == 0;
-                let sz = if is_star {
-                    base_size * (1.15 + 0.35 * rem)
-                } else {
-                    base_size * (0.68 + 0.38 * rem)
-                };
-                out.push(([px, py, pz], sz, (a8 << 24) | rgb, is_star));
+                    // Exploded shell position with slight firework gravity droop
+                    let droop = -0.65 * bloom * bloom;
+                    let shell_pos = [
+                        tr.burst_pos[0] + f64::from(burst_vec[0] * bloom),
+                        tr.burst_pos[1] + f64::from(burst_vec[1] * bloom + droop),
+                        tr.burst_pos[2] + f64::from(burst_vec[2] * bloom),
+                    ];
+
+                    let pos = if gather <= 0.001 {
+                        shell_pos
+                    } else {
+                        let dx = (shell_pos[0] - dest[0]) as f32;
+                        let dy = (shell_pos[1] - dest[1]) as f32;
+                        let dz = (shell_pos[2] - dest[2]) as f32;
+                        let rx = dx * cos_s - dz * sin_s;
+                        let rz = dx * sin_s + dz * cos_s;
+                        let rem = 1.0 - gather;
+                        [
+                            dest[0] + f64::from(rx * rem),
+                            dest[1] + f64::from(dy * rem),
+                            dest[2] + f64::from(rz * rem),
+                        ]
+                    };
+
+                    let rgb = if color_t < 1.0 {
+                        blend_rgb(tr.firework_tint, sample.rgb, color_t)
+                    } else {
+                        sample.rgb
+                    };
+                    let is_star = idx % 8 == 0 && raw_t < 0.78;
+                    let size_mul = if raw_t < 0.32 {
+                        1.15 - 0.25 * bloom
+                    } else {
+                        0.92 + 0.25 * (1.0 - gather)
+                    };
+                    out.push((pos, base_size * size_mul, (a8 << 24) | rgb, is_star));
+                }
+            } else {
+                // Beam mode: dense pixel-colored stardust spirals directly into exact jigsaw pixels!
+                let gather = ease_out_cubic((raw_t / 0.88).clamp(0.0, 1.0));
+                let rem = 1.0 - gather;
+                let swirl = rem * 3.0;
+                let (sin_s, cos_s) = swirl.sin_cos();
+
+                for (idx, (sample, seed)) in
+                    piece.samples.iter().zip(&tr.particle_seeds).enumerate()
+                {
+                    let sx = sample.local_x * self.cell_w;
+                    let sy = -sample.local_y * self.cell_h;
+                    let dest_x =
+                        pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
+                    let dest_y =
+                        pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
+                    let dest_z =
+                        pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
+
+                    let rx = seed[0] * cos_s - seed[2] * sin_s;
+                    let rz = seed[0] * sin_s + seed[2] * cos_s;
+                    let px = dest_x + f64::from(rx * rem);
+                    let py = dest_y + f64::from(seed[1] * rem);
+                    let pz = dest_z + f64::from(rz * rem);
+
+                    let rgb = if raw_t < 0.26 {
+                        blend_rgb(0xFF_F0AC, sample.rgb, raw_t / 0.26)
+                    } else {
+                        sample.rgb
+                    };
+                    let is_star = idx % 8 == 0 && raw_t < 0.78;
+                    out.push((
+                        [px, py, pz],
+                        base_size * (0.85 + 0.35 * rem),
+                        (a8 << 24) | rgb,
+                        is_star,
+                    ));
+                }
             }
         }
     }
@@ -1113,8 +1336,19 @@ fn scan_point_on_piece(
     ]
 }
 
-fn eval_beam_comet(start: [f64; 3], end: [f64; 3], arc: [f32; 3], u: f32) -> ([f64; 3], [f32; 3]) {
-    let t = ease_in_out_cubic(u);
+fn eval_launch_curve(
+    start: [f64; 3],
+    end: [f64; 3],
+    arc: [f32; 3],
+    u: f32,
+    is_firework: bool,
+) -> ([f64; 3], [f32; 3]) {
+    // Firework rockets launch fast from ground and decelerate gently right at apex detonation!
+    let t = if is_firework {
+        ease_out_cubic(u)
+    } else {
+        ease_in_out_cubic(u)
+    };
     let mid = [
         (start[0] + end[0]) * 0.5 + f64::from(arc[0]),
         (start[1] + end[1]) * 0.5 + f64::from(arc[1]),
@@ -1159,32 +1393,31 @@ fn compute_track_pose(
         tr.target_up,
     );
 
-    let (center, rot, alpha, scale, flash) = if elapsed < tr.t_gather_end {
-        // Stage 1: Condensing from fine laser-scanned stardust.
-        let t =
-            ((elapsed - tr.t_gather_start) / (tr.t_gather_end - tr.t_gather_start)).clamp(0.0, 1.0);
-        let alpha = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
-        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.22;
+    let (center, rot, alpha, scale, flash) = if elapsed < tr.t_coalesce_end {
+        // TRUE particle coalescence: solid piece stays completely invisible (alpha = 0) while the
+        // ~170 glowing particles assemble into the jigsaw silhouette, then crystallizes crisply
+        // ONLY in the final 18% (`0.82..1.00`) as the particles lock in!
+        let t = ((elapsed - tr.t_burst) / (tr.t_coalesce_end - tr.t_burst)).clamp(0.0, 1.0);
+        let alpha = ((t - 0.80) / 0.20).clamp(0.0, 1.0);
+        let flash = if t >= 0.78 {
+            ((1.0 - (t - 0.78) / 0.22).clamp(0.0, 1.0)) * 0.72
+        } else {
+            0.0
+        };
+        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.20;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
-        (
-            c,
-            tr.stage_rot,
-            alpha,
-            0.88 + 0.12 * ease_out_cubic(t),
-            (1.0 - alpha) * 0.65,
-        )
+        (c, tr.stage_rot, alpha, 0.96 + 0.04 * alpha, flash)
     } else if elapsed < tr.t_fly_start {
-        // Brief 3D floating hover beat before gliding seamlessly into the canvas.
-        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.22;
+        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.20;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
-        (c, tr.stage_rot, 1.0, 1.0, 0.20)
+        (c, tr.stage_rot, 1.0, 1.0, 0.16)
     } else if elapsed < tr.t_fly_end {
-        // Stage 2: Smooth continuous S-curve glide straight into its exact final slot!
+        // Smooth continuous S-curve glide straight into its exact final canvas slot!
         let u = ((elapsed - tr.t_fly_start) / (tr.t_fly_end - tr.t_fly_start)).clamp(0.0, 1.0);
         let e = ease_in_out_cubic(u);
-        let arc_h = (u * std::f32::consts::PI).sin() * 1.15;
+        let arc_h = (u * std::f32::consts::PI).sin() * 1.1;
         let c = [
             tr.stage_pos[0] + (target[0] - tr.stage_pos[0]) * f64::from(e),
             tr.stage_pos[1] + (target[1] - tr.stage_pos[1]) * f64::from(e) + f64::from(arc_h),
@@ -1196,10 +1429,9 @@ fn compute_track_pose(
             tr.stage_rot[1] * rem,
             tr.stage_rot[2] * rem,
         ];
-        (c, r, 1.0, 1.0, 0.14 * (1.0 - u))
+        (c, r, 1.0, 1.0, 0.10 * (1.0 - u))
     } else {
-        // Locked smoothly in its final canvas slot with a crisp settling sparkle!
-        let snap_flash = (1.0 - (elapsed - tr.t_fly_end) / 0.42).clamp(0.0, 1.0) * 0.48;
+        let snap_flash = (1.0 - (elapsed - tr.t_fly_end) / 0.38).clamp(0.0, 1.0) * 0.42;
         (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash)
     };
 

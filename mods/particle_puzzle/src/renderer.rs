@@ -1,23 +1,23 @@
-//! World-space 3D rendering for the Particle Puzzle Projector (`v0.3.1`):
-//! - Draws interlocking textured jigsaw pieces (`ATLAS_TEX_ID`) and seamless full artwork
-//!   (`FULL_TEX_ID`) via shader-pack calibrated `RenderPipeline` variants (`Standard` / `Vivid` / `Bloom`).
+//! World-space 3D rendering for the Particle Puzzle Projector (`v0.4.0`):
+//! - Auto-detects active Iris/Photon/BSL/Complementary shader packs via `host.shader_pack_state()`:
+//!   - With shader pack: uses `jigsaw_shaderpack` (`SHADER_PACK`) which decodes `sRGB -> linear`
+//!     (`pow(rgb, 2.2)`) and applies calibrated exposure compensation (`vertexColor.rgb`) so images
+//!     stay deep, vivid, and NEVER overexpose or turn milky white!
+//!   - Without shader pack: uses `jigsaw_vanilla` for exact 1:1 faithful sRGB colors.
 //! - Draws ALL particles (circular stardust orbs, 4-point celestial star sparkles, feathered optical
-//!   laser projection beams, slender golden waterfall threads, weeping-willow firework trails) in ONE
-//!   silky GPU batch using our procedural GLSL `glow_particle` (`PipelineBlend::Additive`) shader,
-//!   and warm rounded glowing Kongming sky lanterns via `soft_lantern` (`PipelineBlend::Translucent`)!
-//! - Draws glowing 3D floating sky subtitles / synchronized LRC lyrics via `WorldDrawContext::text`.
+//!   beams / rocket trails / willow fireworks / golden waterfalls) in ONE silky GPU batch via
+//!   `glow_particle` (`PipelineBlend::Additive`), and warm rounded glowing Kongming sky lanterns via
+//!   `soft_lantern` (`PipelineBlend::Translucent`).
 
 use crate::animation::{ActiveShow, FullCanvasPose, ParticleKind, PiecePose};
-use crate::config::ShaderProfile;
 use mod_api::{
     ClientHost, DrawBindings, Identifier, MeshDraw, PipelineBlend, RegisterRenderPipelinesEvent,
     RenderPipeline, RenderPipelineRef, Sampler, SamplerAddress, SamplerFilter, Text, TextureSource,
     WorldDepth, WorldDrawContext, WorldQuad, WorldRenderView, WorldTextOptions,
 };
 
-pub const PIPELINE_STANDARD_ID: &str = "particle_puzzle:jigsaw_standard";
-pub const PIPELINE_VIVID_ID: &str = "particle_puzzle:jigsaw_vivid";
-pub const PIPELINE_BLOOM_ID: &str = "particle_puzzle:jigsaw_bloom";
+pub const PIPELINE_VANILLA_ID: &str = "particle_puzzle:jigsaw_vanilla";
+pub const PIPELINE_SHADERPACK_ID: &str = "particle_puzzle:jigsaw_shaderpack";
 pub const PIPELINE_GLOW_PARTICLE_ID: &str = "particle_puzzle:glow_particle";
 pub const PIPELINE_SOFT_LANTERN_ID: &str = "particle_puzzle:soft_lantern";
 
@@ -28,7 +28,6 @@ pub const ATLAS_TEX_ID: &str = "particle_puzzle:dynamic/atlas";
 pub const FULL_TEX_ID: &str = "particle_puzzle:dynamic/full";
 pub const PREVIEW_TEX_ID: &str = "particle_puzzle:dynamic/preview";
 
-// Procedural shape bands encoded into UV.y for `particle_glow.fsh`
 const UV_ORB: [f32; 2] = [0.0, 1.0];
 const UV_STAR: [f32; 2] = [2.0, 3.0];
 const UV_STREAK: [f32; 2] = [4.0, 5.0];
@@ -62,9 +61,8 @@ pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
             }
             event.register(p);
         };
-        make(PIPELINE_STANDARD_ID, None);
-        make(PIPELINE_VIVID_ID, Some("SHADER_VIVID"));
-        make(PIPELINE_BLOOM_ID, Some("SHADER_BLOOM"));
+        make(PIPELINE_VANILLA_ID, None);
+        make(PIPELINE_SHADERPACK_ID, Some("SHADER_PACK"));
     }
 
     if let Ok(pshader) = Identifier::parse(PARTICLE_SHADER_ID) {
@@ -96,24 +94,23 @@ pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
 
 #[derive(Clone, Copy, Default)]
 pub struct PipelineSet {
-    pub standard: Option<RenderPipelineRef>,
-    pub vivid: Option<RenderPipelineRef>,
-    pub bloom: Option<RenderPipelineRef>,
+    pub vanilla: Option<RenderPipelineRef>,
+    pub shaderpack: Option<RenderPipelineRef>,
     pub glow_particle: Option<RenderPipelineRef>,
     pub soft_lantern: Option<RenderPipelineRef>,
 }
 
 impl PipelineSet {
-    pub fn pick(&self, profile: ShaderProfile) -> Option<RenderPipelineRef> {
-        match profile {
-            ShaderProfile::Standard => self.standard.or(self.vivid).or(self.bloom),
-            ShaderProfile::Vivid => self.vivid.or(self.standard).or(self.bloom),
-            ShaderProfile::Bloom => self.bloom.or(self.vivid).or(self.standard),
+    pub fn pick_artwork(&self, pack_active: bool) -> Option<RenderPipelineRef> {
+        if pack_active {
+            self.shaderpack.or(self.vanilla)
+        } else {
+            self.vanilla.or(self.shaderpack)
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.standard.is_none() && self.vivid.is_none() && self.bloom.is_none()
+        self.vanilla.is_none() && self.shaderpack.is_none()
     }
 }
 
@@ -136,9 +133,8 @@ pub fn resolve_pipelines(render_assets: &dyn mod_api::RenderAssets) -> PipelineS
             .and_then(|id| render_assets.render_pipeline(&id).ok())
     };
     PipelineSet {
-        standard: get(PIPELINE_STANDARD_ID),
-        vivid: get(PIPELINE_VIVID_ID),
-        bloom: get(PIPELINE_BLOOM_ID),
+        vanilla: get(PIPELINE_VANILLA_ID),
+        shaderpack: get(PIPELINE_SHADERPACK_ID),
         glow_particle: get(PIPELINE_GLOW_PARTICLE_ID),
         soft_lantern: get(PIPELINE_SOFT_LANTERN_ID),
     }
@@ -216,11 +212,11 @@ impl RenderState {
                     oz + f64::from(angle.sin() * r),
                 ];
                 let alpha = (phase * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-                let a8 = (alpha * 220.0).round() as u32;
+                let a8 = (alpha * 200.0).round() as u32;
                 if a8 > 8 {
                     let rgb = if k % 2 == 0 { 0xFF_E89E } else { 0xBE_9AFF };
                     let uv_v = if k == 0 { UV_STAR } else { UV_ORB };
-                    let sz = if k == 0 { 0.12 } else { 0.085 };
+                    let sz = if k == 0 { 0.11 } else { 0.08 };
                     if self.pipelines.glow_particle.is_some() {
                         push_gl_billboard(
                             &mut self.additive_particle_bytes,
@@ -268,6 +264,7 @@ impl RenderState {
         view: &WorldRenderView<'_>,
         draw: &mut dyn WorldDrawContext,
         show: &ActiveShow,
+        pack_active: bool,
     ) {
         if view.camera.dimension != show.dimension {
             return;
@@ -279,8 +276,17 @@ impl RenderState {
         let full_pose = show.full_canvas_pose();
         let mut drew_textured = false;
 
-        // 1a. Interlocking jigsaw pieces (using the active Standard / Vivid / Bloom shader variant!).
-        if let Some(pipeline) = self.pipelines.pick(show.shader_profile)
+        let art_gain = if pack_active {
+            show.brightness.shader_pack_rgb_u8()
+        } else {
+            show.brightness.vanilla_rgb_u8()
+        };
+        let p_alpha_scale = if pack_active { 0.72_f32 } else { 1.0_f32 };
+        let scale_a =
+            |a: u32| -> u32 { ((a as f32) * p_alpha_scale).round().clamp(0.0, 255.0) as u32 };
+
+        // 1a. Interlocking jigsaw pieces (auto-calibrated for shader pack vs vanilla!).
+        if let Some(pipeline) = self.pipelines.pick_artwork(pack_active)
             && self.uploaded_revision == show.texture_revision
         {
             if !poses.is_empty()
@@ -290,7 +296,7 @@ impl RenderState {
                 self.vertex_bytes.reserve(poses.len() * 4 * 24);
                 for pose in &poses {
                     let piece = &show.puzzle.pieces[pose.piece_idx];
-                    push_piece_quad_vertices(&mut self.vertex_bytes, cam, pose, piece.uv);
+                    push_piece_quad_vertices(&mut self.vertex_bytes, cam, pose, piece.uv, art_gain);
                 }
                 let vert_count = (self.vertex_bytes.len() / 24) as u32;
                 if vert_count >= 4 {
@@ -316,7 +322,7 @@ impl RenderState {
                 && let Ok(full_id) = Identifier::parse(FULL_TEX_ID)
             {
                 self.full_vertex_bytes.clear();
-                push_full_quad_vertices(&mut self.full_vertex_bytes, cam, &full);
+                push_full_quad_vertices(&mut self.full_vertex_bytes, cam, &full, art_gain);
                 let bindings = DrawBindings::default()
                     .texture("PuzzleTex", TextureSource::DynamicTexture(&full_id));
                 if draw
@@ -334,7 +340,7 @@ impl RenderState {
             }
         }
 
-        // 2. Silky procedural GLSL particles (ONE additive draw call + ONE lantern draw call!)
+        // 2. Silky procedural GLSL particles (ONE additive batch + ONE lantern batch!)
         self.additive_particle_bytes.clear();
         self.lantern_particle_bytes.clear();
         self.fallback_quads.clear();
@@ -348,31 +354,29 @@ impl RenderState {
         let use_glow_shader = self.pipelines.glow_particle.is_some();
         let use_lantern_shader = self.pipelines.soft_lantern.is_some();
 
-        // 2a. Silky tapered optical projection laser beams from the ground projector lens to each piece
+        // 2a. Optical laser projection beams (Beam mode)
         for beam in show.directed_beams() {
-            let a8 = (beam.intensity * 215.0).round() as u32;
+            let a8 = scale_a((beam.intensity * 210.0).round() as u32);
             if a8 > 8 {
                 if use_glow_shader {
-                    // Draw beam from scanning point (`to` = bright head) back to lens (`from` = tail)
                     push_gl_ribbon(
                         &mut self.additive_particle_bytes,
                         cam,
                         cam_right,
                         beam.to,
                         beam.from,
-                        0.15,
+                        0.14,
                         UV_STREAK,
                         (a8 << 24) | beam.rgb,
                     );
-                    // Bright little glowing tip star right at the scanning point!
                     push_gl_billboard(
                         &mut self.additive_particle_bytes,
                         cam,
                         beam.to,
                         cam_right,
                         cam_up,
-                        0.32,
-                        0.32,
+                        0.30,
+                        0.30,
                         UV_STAR,
                         (a8 << 24) | 0xFF_F8D4,
                     );
@@ -390,13 +394,18 @@ impl RenderState {
             }
         }
 
-        // 2b. Fine converging stage-1 stardust orbs & 4-point star sparkles
+        // 2b. High-density coalescing firework/stardust particles forming each jigsaw piece!
         self.gather_scratch.clear();
         show.gathering_particles(&mut self.gather_scratch);
         for &(pos, size, argb, is_star) in &self.gather_scratch {
+            let a8 = scale_a((argb >> 24) & 0xFF);
+            let rgb = argb & 0x00FF_FFFF;
+            if a8 <= 6 {
+                continue;
+            }
             if use_glow_shader {
                 let uv_v = if is_star { UV_STAR } else { UV_ORB };
-                let r = size * 1.95;
+                let r = size * 1.9;
                 push_gl_billboard(
                     &mut self.additive_particle_bytes,
                     cam,
@@ -406,7 +415,7 @@ impl RenderState {
                     r,
                     r,
                     uv_v,
-                    argb,
+                    (a8 << 24) | rgb,
                 );
             } else {
                 push_fallback_billboard(
@@ -416,7 +425,7 @@ impl RenderState {
                     cam_up,
                     size * 0.7,
                     size * 0.7,
-                    argb,
+                    (a8 << 24) | rgb,
                 );
             }
         }
@@ -433,7 +442,7 @@ impl RenderState {
                     } else {
                         1.0
                     };
-                    let a8 = (fade * 242.0).round() as u32;
+                    let a8 = (fade * 238.0).round() as u32;
                     if a8 > 8 {
                         if use_lantern_shader {
                             push_gl_billboard(
@@ -462,7 +471,7 @@ impl RenderState {
                 }
                 ParticleKind::FireworkRocket | ParticleKind::BeamTrail => {
                     let fade = (1.0 - life_t * 0.82).clamp(0.0, 1.0);
-                    let a8 = (fade * 242.0).round() as u32;
+                    let a8 = scale_a((fade * 240.0).round() as u32);
                     if a8 > 8 {
                         let tail = velocity_tail(p.pos, p.vel, 0.085, 0.28, 1.35);
                         if use_glow_shader {
@@ -496,7 +505,7 @@ impl RenderState {
                     } else {
                         1.0
                     };
-                    let a8 = (fade * twinkle * 248.0).round() as u32;
+                    let a8 = scale_a((fade * twinkle * 245.0).round() as u32);
                     if a8 > 8 {
                         let tail = velocity_tail(p.pos, p.vel, 0.17, 0.42, 2.25);
                         if use_glow_shader {
@@ -525,7 +534,7 @@ impl RenderState {
                 }
                 ParticleKind::GoldWaterfall => {
                     let fade = (1.0 - life_t).clamp(0.0, 1.0);
-                    let a8 = (fade * 232.0).round() as u32;
+                    let a8 = scale_a((fade * 228.0).round() as u32);
                     if a8 > 8 {
                         let tail = velocity_tail(p.pos, p.vel, 0.13, 0.24, 1.05);
                         if use_glow_shader {
@@ -555,9 +564,9 @@ impl RenderState {
                 ParticleKind::StarSpark => {
                     let fade = (1.0 - life_t).clamp(0.0, 1.0);
                     let twinkle = ((p.age * 16.0).sin() * 0.25 + 0.75).clamp(0.4, 1.0);
-                    let a8 = (fade * twinkle * 248.0).round() as u32;
+                    let a8 = scale_a((fade * twinkle * 245.0).round() as u32);
                     if a8 > 8 {
-                        let sz = p.size * (0.75 + 0.55 * fade) * 1.9;
+                        let sz = p.size * (0.75 + 0.55 * fade) * 1.85;
                         if use_glow_shader {
                             push_gl_billboard(
                                 &mut self.additive_particle_bytes,
@@ -585,9 +594,9 @@ impl RenderState {
                 }
                 ParticleKind::Spark => {
                     let fade = (1.0 - life_t).clamp(0.0, 1.0);
-                    let a8 = (fade * 238.0).round() as u32;
+                    let a8 = scale_a((fade * 235.0).round() as u32);
                     if a8 > 8 {
-                        let sz = p.size * (0.65 + 0.45 * fade) * 1.9;
+                        let sz = p.size * (0.65 + 0.45 * fade) * 1.85;
                         if use_glow_shader {
                             push_gl_billboard(
                                 &mut self.additive_particle_bytes,
@@ -851,7 +860,7 @@ fn velocity_tail(
     ]
 }
 
-fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPose) {
+fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPose, rgb_gain: u8) {
     let rx = f64::from(pose.right_axis[0] * pose.half_w);
     let ry = f64::from(pose.right_axis[1] * pose.half_w);
     let rz = f64::from(pose.right_axis[2] * pose.half_w);
@@ -864,9 +873,9 @@ fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPo
     let cz = pose.center[2] - cam[2];
 
     let color = [
-        255u8,
-        255u8,
-        255u8,
+        rgb_gain,
+        rgb_gain,
+        rgb_gain,
         (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
     ];
     let verts: [([f32; 3], [f32; 2]); 4] = [
@@ -906,7 +915,13 @@ fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPo
     push_quad_bytes(buf, verts, color);
 }
 
-fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, uv: [f32; 4]) {
+fn push_piece_quad_vertices(
+    buf: &mut Vec<u8>,
+    cam: [f64; 3],
+    pose: &PiecePose,
+    uv: [f32; 4],
+    rgb_gain: u8,
+) {
     let rx = f64::from(pose.right_axis[0] * pose.half_w);
     let ry = f64::from(pose.right_axis[1] * pose.half_w);
     let rz = f64::from(pose.right_axis[2] * pose.half_w);
@@ -920,9 +935,9 @@ fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, 
 
     let [u0, v0, u1, v1] = uv;
     let color = [
-        255u8,
-        255u8,
-        255u8,
+        rgb_gain,
+        rgb_gain,
+        rgb_gain,
         (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
     ];
     let verts: [([f32; 3], [f32; 2]); 4] = [
@@ -962,9 +977,10 @@ fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, 
     push_quad_bytes(buf, verts, color);
 
     if pose.flash > 0.05 {
-        let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.55) * 140.0).round() as u8;
+        let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.50) * 120.0).round() as u8;
         if glow_a > 6 {
-            push_quad_bytes(buf, verts, [235u8, 248u8, 255u8, glow_a]);
+            let fg = rgb_gain.saturating_add(40);
+            push_quad_bytes(buf, verts, [fg, fg, fg, glow_a]);
         }
     }
 }

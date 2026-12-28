@@ -75,6 +75,7 @@ pub(crate) struct SharedState {
     pub editing: ui::EditingSession,
     pub active_show: Option<ActiveShow>,
     pub active_music: Option<ActiveMusic>,
+    pub previewing_music: bool,
     slideshow: Option<SlideshowState>,
     pub render: renderer::RenderState,
     pub last_camera_yaw: f32,
@@ -95,6 +96,7 @@ impl Default for SharedState {
             editing: ui::EditingSession::default(),
             active_show: None,
             active_music: None,
+            previewing_music: false,
             slideshow: None,
             render: renderer::RenderState::default(),
             last_camera_yaw: 0.0,
@@ -131,12 +133,10 @@ impl SharedState {
         let images = config::scan_images(config_dir);
         let musics = config::scan_music(config_dir);
         let folder_hint = config::primary_puzzle_dir_hint(config_dir);
-        let prev_tab = self.editing.tab;
         self.editing = ui::EditingSession {
             dimension: dimension.to_owned(),
             pos,
             config: cfg,
-            tab: prev_tab,
             images,
             musics,
             folder_hint,
@@ -181,8 +181,13 @@ impl SharedState {
             );
         }
         let (src_w, src_h, src_rgba) = jigsaw::load_source_rgba(resolved.as_deref())?;
-        let baked =
-            jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cfg.cols, cfg.rows, cfg.glow_border);
+        self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
+        let rev = self.texture_revision;
+        let aspect = (src_w as f32 / src_h.max(1) as f32).clamp(0.35, 3.0);
+        let grid_seed =
+            rev.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((pos[0] as u64) << 16) ^ (pos[2] as u64);
+        let (cols, rows) = animation::pick_random_grid(aspect, grid_seed);
+        let baked = jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cols, rows, cfg.glow_border);
         let atlas_w = baked.atlas_w;
         let atlas_h = baked.atlas_h;
         let atlas_rgba = baked.atlas_rgba.clone();
@@ -193,8 +198,6 @@ impl SharedState {
         let subtitle_track =
             subtitles::SubtitleTrack::load(config_dir, &cfg.image_name, &cfg.music_key);
 
-        self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
-        let rev = self.texture_revision;
         let show = ActiveShow::start(
             dimension.to_owned(),
             pos,
@@ -206,6 +209,7 @@ impl SharedState {
             rev,
         );
         self.active_show = Some(show);
+        self.previewing_music = false;
         let old_music = if keep_music {
             None
         } else {
@@ -219,10 +223,8 @@ impl SharedState {
         };
         Ok((
             format!(
-                "§e[粒子拼图]§r 投影仪已发射光束，正在绘制「{title}」（{}×{} 块 · {}）！",
-                cfg.cols,
-                cfg.rows,
-                cfg.shader_profile.label()
+                "§e[粒子拼图]§r 正在以「{}」呈现「{title}」（随机 {cols}×{rows} 块）！",
+                cfg.launch_style.label()
             ),
             rev,
             atlas_w,
@@ -240,6 +242,7 @@ pub(crate) fn stop_show_and_music_unlocked(host: &dyn ClientHost) {
     let old_music = SHARED.lock().ok().and_then(|mut sh| {
         sh.active_show = None;
         sh.slideshow = None;
+        sh.previewing_music = false;
         sh.active_music.take()
     });
     if let Some(music) = old_music {
@@ -247,24 +250,57 @@ pub(crate) fn stop_show_and_music_unlocked(host: &dyn ClientHost) {
     }
 }
 
-/// Preview the music currently selected in the settings UI (or stop preview if already playing).
-pub(crate) fn preview_editing_music_unlocked(host: &mut dyn ClientHost) {
+/// Stop preview music cleanly when closing the UI (if no live show is currently running).
+pub(crate) fn stop_preview_if_only_previewing_unlocked(host: &dyn ClientHost) {
+    let old_music = SHARED.lock().ok().and_then(|mut sh| {
+        if sh.previewing_music && sh.active_show.is_none() {
+            sh.previewing_music = false;
+            sh.active_music.take()
+        } else {
+            None
+        }
+    });
+    if let Some(music) = old_music {
+        music.stop(host);
+    }
+}
+
+/// Toggle music preview cleanly: clicking while previewing STOPS the music immediately!
+pub(crate) fn toggle_preview_music_unlocked(host: &mut dyn ClientHost) {
     let dir = host.config_dir().to_path_buf();
-    let (old_music, music_key, vol) = match SHARED.lock() {
-        Ok(mut sh) => (
-            sh.active_music.take(),
-            sh.editing.config.music_key.clone(),
-            sh.editing.config.music_volume,
-        ),
+    let (was_previewing, old_music, music_key, vol) = match SHARED.lock() {
+        Ok(mut sh) => {
+            let prev = sh.previewing_music;
+            sh.previewing_music = false;
+            (
+                prev,
+                sh.active_music.take(),
+                sh.editing.config.music_key.clone(),
+                sh.editing.config.music_volume,
+            )
+        }
         Err(_) => return,
     };
     if let Some(music) = old_music {
         music.stop(host);
     }
+    if was_previewing {
+        if let Ok(mut sh) = SHARED.lock() {
+            sh.editing.status_line = "已停止试听音乐".to_owned();
+        }
+        return;
+    }
+    if vol == 0 {
+        if let Ok(mut sh) = SHARED.lock() {
+            sh.editing.status_line = "当前音量为静音，请先调大音量再试听".to_owned();
+        }
+        return;
+    }
     match audio::start_music(host, &dir, &music_key, vol) {
         Ok(Some(handle)) => {
             if let Ok(mut sh) = SHARED.lock() {
                 sh.active_music = Some(handle);
+                sh.previewing_music = true;
                 sh.editing.status_line = format!(
                     "正在试听：{}（音量 {vol}%）",
                     sh.editing.current_music_label()
@@ -787,9 +823,10 @@ impl Hooks for ParticlePuzzleMod {
 
     fn submit_custom_geometry(
         &self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         event: &mut SubmitCustomGeometryEvent<'_>,
     ) {
+        let pack_active = host.shader_pack_state().is_some();
         let Ok(mut sh) = SHARED.lock() else {
             return;
         };
@@ -803,7 +840,8 @@ impl Hooks for ParticlePuzzleMod {
             .submit_idle_projectors(event.view, event.draw, &idle_positions);
 
         if let Some(taken) = sh.active_show.take() {
-            sh.render.submit(event.view, event.draw, &taken);
+            sh.render
+                .submit(event.view, event.draw, &taken, pack_active);
             sh.active_show = Some(taken);
         }
     }
