@@ -1,10 +1,11 @@
-//! Clean, uncluttered 3-tab Chinese settings screen for the Particle Puzzle Projector (`v0.2.1`):
-//! - Tab 1 (素材与音乐): Image selector, Music selector, SFX toggle & Refresh
+//! Clean, uncluttered 3-tab Chinese settings screen for the Particle Puzzle Projector (`v0.3.0`):
+//! - Tab 1 (素材与音乐): Image selector, Music selector, Volume, SFX toggle, Music Preview & Refresh
 //! - Tab 2 (空间与网格): Grid, Tilt, Width, Height, Distance & Facing
-//! - Tab 3 (演出与特效): Duration, Fireworks/Lanterns, Seamless Finish & Auto-Dissolve
-//! - Live thumbnail preview on top-left; every button updates immediately via clean screen refresh.
+//! - Tab 3 (演出与特效): Shader HDR/Bloom profile, Play Mode (Single/Auto-Dissolve/Slideshow),
+//!   Duration, Fireworks/Lanterns, Seamless Finish & Glowing 3D Sky Subtitles
+//! - Live thumbnail preview on top-left; every button updates immediately.
 
-use crate::config::{ImageEntry, MusicEntry, ProjectorConfig};
+use crate::config::{ImageEntry, MusicEntry, PlayMode, ProjectorConfig};
 use crate::renderer::PREVIEW_TEX_ID;
 use crate::{MOD_ID, SHARED};
 use mod_api::client::widgets::Button;
@@ -86,6 +87,31 @@ impl EditingSession {
     }
 }
 
+fn play_mode_label(cfg: &ProjectorConfig) -> &'static str {
+    match (cfg.play_mode, cfg.auto_dissolve) {
+        (PlayMode::Slideshow, _) => "相册连播",
+        (PlayMode::Single, true) => "单张消散",
+        (PlayMode::Single, false) => "单张停留",
+    }
+}
+
+fn cycle_play_mode(cfg: &mut ProjectorConfig) {
+    match (cfg.play_mode, cfg.auto_dissolve) {
+        (PlayMode::Single, false) => {
+            cfg.play_mode = PlayMode::Single;
+            cfg.auto_dissolve = true;
+        }
+        (PlayMode::Single, true) => {
+            cfg.play_mode = PlayMode::Slideshow;
+            cfg.auto_dissolve = false;
+        }
+        (PlayMode::Slideshow, _) => {
+            cfg.play_mode = PlayMode::Single;
+            cfg.auto_dissolve = false;
+        }
+    }
+}
+
 struct PanelLayout {
     x0: f32,
     y0: f32,
@@ -100,7 +126,7 @@ struct PanelLayout {
 }
 
 fn compute_layout(sw: f32, sh: f32) -> PanelLayout {
-    let w = (sw - 32.0).clamp(296.0, 386.0);
+    let w = (sw - 32.0).clamp(296.0, 392.0);
     let h = 194.0;
     let x0 = ((sw - w) * 0.5).floor();
     let y0 = ((sh - h) * 0.5).max(16.0).floor();
@@ -161,11 +187,11 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
             [tx, lay.tab_y, lay.tab_w, row_h],
             Text::literal(label),
             move |_, _| {
-                if let Ok(mut sh) = SHARED.lock() {
-                    if sh.editing.tab != tab {
-                        sh.editing.tab = tab;
-                        sh.pending_reopen = true;
-                    }
+                if let Ok(mut sh) = SHARED.lock()
+                    && sh.editing.tab != tab
+                {
+                    sh.editing.tab = tab;
+                    sh.pending_reopen = true;
                 }
             },
         ));
@@ -252,33 +278,49 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 },
             ));
 
-            // Row 3: SFX toggle + Refresh folders
+            // Row 3: 4 equal buttons — Volume | SFX | Preview Music | Refresh Folders
             let y3 = y2 + row_gap;
+            let q_gap = 4.0;
+            let q_w = ((lay.w - q_gap * 3.0) / 4.0).floor();
             event.widgets.add_button(Button::new(
-                [lay.x0, y3, half_w, row_h],
-                Text::literal(format!(
-                    "演出音效：{}",
-                    if cfg.sound_effects {
-                        "开启"
-                    } else {
-                        "关闭"
+                [lay.x0, y3, q_w, row_h],
+                Text::literal(format!("音量：{}%", cfg.music_volume)),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.cycle_music_volume();
+                        let vol = sh.editing.config.music_volume;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("音量：{vol}%"));
                     }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + q_w + q_gap, y3, q_w, row_h],
+                Text::literal(format!(
+                    "音效：{}",
+                    if cfg.sound_effects { "开" } else { "关" }
                 )),
                 move |state, host| {
                     if let Ok(mut sh) = SHARED.lock() {
                         sh.editing.config.sound_effects = !sh.editing.config.sound_effects;
                         let on = sh.editing.config.sound_effects;
                         sh.save_editing(host.config_dir());
-                        state.message = Text::literal(format!(
-                            "演出音效：{}",
-                            if on { "开启" } else { "关闭" }
-                        ));
+                        state.message =
+                            Text::literal(format!("音效：{}", if on { "开" } else { "关" }));
                     }
                 },
             ));
             event.widgets.add_button(Button::new(
-                [rx, y3, half_w, row_h],
-                Text::literal("↻ 刷新本地图片与音乐"),
+                [lay.x0 + (q_w + q_gap) * 2.0, y3, q_w, row_h],
+                Text::literal("♪ 试听音乐"),
+                move |_, host| {
+                    crate::preview_editing_music_unlocked(host);
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + (q_w + q_gap) * 3.0, y3, q_w, row_h],
+                Text::literal("↻ 刷新素材"),
                 move |_, host| {
                     if let Ok(mut sh) = SHARED.lock() {
                         let dir = host.config_dir().to_path_buf();
@@ -289,7 +331,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                         let imgs = sh.editing.images.len().saturating_sub(1);
                         let tracks = sh.editing.musics.len().saturating_sub(9);
                         sh.editing.status_line =
-                            format!("已刷新：找到 {imgs} 张自定义图片 · {tracks} 首本地音乐");
+                            format!("已刷新：{imgs} 张自定义图片 · {tracks} 首本地音乐");
                     }
                     request_refresh();
                 },
@@ -448,10 +490,37 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         }
 
         SettingsTab::Effects => {
-            // Row 1: Duration + Fireworks & Lanterns
-            let y1 = lay.body_y + 6.0;
+            // Row 1: Shader HDR/Bloom Profile + Play Mode (Single Stay / Auto Dissolve / Slideshow)
+            let y1 = lay.body_y;
             event.widgets.add_button(Button::new(
                 [lay.x0, y1, half_w, row_h],
+                Text::literal(format!("光影适配：{}", cfg.shader_profile.label())),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.shader_profile = sh.editing.config.shader_profile.next();
+                        let lbl = sh.editing.config.shader_profile.label();
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("光影适配：{lbl}"));
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx, y1, half_w, row_h],
+                Text::literal(format!("播放模式：{}", play_mode_label(&cfg))),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        cycle_play_mode(&mut sh.editing.config);
+                        let lbl = play_mode_label(&sh.editing.config);
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("播放模式：{lbl}"));
+                    }
+                },
+            ));
+
+            // Row 2: Duration + Fireworks & Lanterns
+            let y2 = y1 + row_gap;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y2, half_w, row_h],
                 Text::literal(format!("演出节奏：{}", cfg.duration.label())),
                 move |state, host| {
                     if let Ok(mut sh) = SHARED.lock() {
@@ -463,7 +532,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 },
             ));
             event.widgets.add_button(Button::new(
-                [rx, y1, half_w, row_h],
+                [rx, y2, half_w, row_h],
                 Text::literal(format!(
                     "烟花与孔明灯：{}",
                     if cfg.fireworks { "开启" } else { "关闭" }
@@ -481,10 +550,10 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 },
             ));
 
-            // Row 2: Seamless finish + Auto dissolve
-            let y2 = y1 + 32.0;
+            // Row 3: Seamless finish + Glowing 3D sky subtitles
+            let y3 = y2 + row_gap;
             event.widgets.add_button(Button::new(
-                [lay.x0, y2, half_w, row_h],
+                [lay.x0, y3, half_w, row_h],
                 Text::literal(format!(
                     "拼完无缝融合：{}",
                     if cfg.seamless_finish {
@@ -506,27 +575,19 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 },
             ));
             event.widgets.add_button(Button::new(
-                [rx, y2, half_w, row_h],
+                [rx, y3, half_w, row_h],
                 Text::literal(format!(
-                    "拼完状态：{}",
-                    if cfg.auto_dissolve {
-                        "自动星尘消散"
-                    } else {
-                        "停留展示"
-                    }
+                    "夜空发光字幕：{}",
+                    if cfg.subtitles { "开启" } else { "关闭" }
                 )),
                 move |state, host| {
                     if let Ok(mut sh) = SHARED.lock() {
-                        sh.editing.config.auto_dissolve = !sh.editing.config.auto_dissolve;
-                        let on = sh.editing.config.auto_dissolve;
+                        sh.editing.config.subtitles = !sh.editing.config.subtitles;
+                        let on = sh.editing.config.subtitles;
                         sh.save_editing(host.config_dir());
                         state.message = Text::literal(format!(
-                            "拼完状态：{}",
-                            if on {
-                                "自动星尘消散"
-                            } else {
-                                "停留展示"
-                            }
+                            "夜空发光字幕：{}",
+                            if on { "开启" } else { "关闭" }
                         ));
                     }
                 },
@@ -554,7 +615,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 None
             };
             let result = match params {
-                Some((dim, pos, cfg)) => crate::trigger_show_unlocked(host, &dim, pos, &cfg),
+                Some((dim, pos, cfg)) => crate::request_trigger_show(host, &dim, pos, &cfg),
                 None => Err("内部状态锁定失败".to_owned()),
             };
             match result {
@@ -572,11 +633,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         [lay.x0 + trigger_w + 4.0, lay.footer_y, act_w, row_h],
         Text::literal("✦ 消散"),
         move |_, host| {
-            if let Ok(mut sh) = SHARED.lock()
-                && let Some(show) = &mut sh.active_show
-            {
-                show.begin_dissolve();
-            }
+            crate::request_dissolve_show(host);
             host.close_screen();
         },
     ));
@@ -584,7 +641,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         [lay.x0 + trigger_w + act_w + 8.0, lay.footer_y, act_w, row_h],
         Text::literal("■ 停止"),
         move |_, host| {
-            crate::stop_show_and_music_unlocked(host);
+            crate::request_stop_show(host);
             host.close_screen();
         },
     ));
@@ -655,17 +712,20 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
             match sh.editing.tab {
                 SettingsTab::Media => {
                     format!(
-                        "图片：{}/   ·   音乐：{}/music/",
+                        "图片/字幕：{}/  ·  音乐：{}/music/",
                         sh.editing.folder_hint, sh.editing.folder_hint
                     )
                 }
                 SettingsTab::Space => "调整拼图块数、空中位置、尺寸与俯倾视角".to_owned(),
-                SettingsTab::Effects => "调整动画时长、烟花灯笼与无缝融合效果".to_owned(),
+                SettingsTab::Effects => {
+                    "支持光影 HDR 泛光、相册连播、LRC 字幕与联机同步".to_owned()
+                }
             }
         } else {
             sh.editing.status_line.clone()
         };
-        let footer = "潜行右键方块可贴原版按钮或接红石，按下即自动发射光束触发演出".to_owned();
+        let footer =
+            "潜行右键方块可贴原版按钮或接红石，按下自动发射光束并同步给联机队友".to_owned();
         (title, sub, footer, sh.editing.preview_ready, sh.editing.tab)
     } else {
         (

@@ -51,19 +51,21 @@ impl ActiveMusic {
     }
 }
 
-/// Start the selected music track (vanilla disc or local `.ogg`/`.wav` file).
+/// Start the selected music track (vanilla disc or local `.ogg`/`.wav` file) at `volume_percent`.
 pub fn start_music(
     host: &dyn ClientHost,
     config_dir: &Path,
     music_key: &str,
+    volume_percent: u8,
 ) -> Result<Option<ActiveMusic>, String> {
     if music_key.is_empty() || music_key == MUSIC_NONE {
         return Ok(None);
     }
+    let gain = (f32::from(volume_percent.clamp(10, 100)) / 100.0).clamp(0.1, 1.0);
     if let Some(sound_id) = music_key.strip_prefix("disc:") {
         let mut play = SoundPlay::ui(sound_id);
         play.source = SoundSource::Records;
-        play.volume = 0.85;
+        play.volume = gain;
         play.attenuation = SoundAttenuation::None;
         play.relative = true;
         play.effects = SoundEffects::NONE;
@@ -73,7 +75,14 @@ pub fn start_music(
         let Some(path) = resolve_music_path(config_dir, file_name) else {
             return Err(format!("找不到音乐文件：{file_name}"));
         };
-        let (channels, sample_rate, pcm) = decode_audio_file(&path)?;
+        let (channels, sample_rate, mut pcm) = decode_audio_file(&path)?;
+        if gain < 0.99 {
+            for s in &mut pcm {
+                *s = (f32::from(*s) * gain)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            }
+        }
         let spec = StreamSpec::new(SoundSource::Music, channels, sample_rate);
         let stream = host
             .open_audio_stream(

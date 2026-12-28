@@ -6,43 +6,79 @@
 //!   subtle idle crystal motes floating above nearby placed projectors.
 
 use crate::animation::{ActiveShow, FullCanvasPose, ParticleKind, PiecePose};
+use crate::config::ShaderProfile;
 use mod_api::{
     ClientHost, DrawBindings, Identifier, MeshDraw, PipelineBlend, RegisterRenderPipelinesEvent,
-    RenderPipeline, RenderPipelineRef, Sampler, SamplerAddress, SamplerFilter, TextureSource,
-    WorldDepth, WorldDrawContext, WorldLine, WorldQuad, WorldRenderView,
+    RenderPipeline, RenderPipelineRef, Sampler, SamplerAddress, SamplerFilter, Text, TextureSource,
+    WorldDepth, WorldDrawContext, WorldLine, WorldQuad, WorldRenderView, WorldTextOptions,
 };
 
-pub const PIPELINE_ID: &str = "particle_puzzle:jigsaw_piece";
+pub const PIPELINE_STANDARD_ID: &str = "particle_puzzle:jigsaw_standard";
+pub const PIPELINE_VIVID_ID: &str = "particle_puzzle:jigsaw_vivid";
+pub const PIPELINE_BLOOM_ID: &str = "particle_puzzle:jigsaw_bloom";
 pub const SHADER_ID: &str = "particle_puzzle:core/puzzle_piece";
 pub const ATLAS_TEX_ID: &str = "particle_puzzle:dynamic/atlas";
 pub const FULL_TEX_ID: &str = "particle_puzzle:dynamic/full";
 pub const PREVIEW_TEX_ID: &str = "particle_puzzle:dynamic/preview";
 
 pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
-    let Ok(id) = Identifier::parse(PIPELINE_ID) else {
-        return;
-    };
     let Ok(shader) = Identifier::parse(SHADER_ID) else {
         return;
     };
     let Ok(vsh) = Identifier::parse("minecraft:core/position_tex_color") else {
         return;
     };
-    event.register(
-        RenderPipeline::new(id, shader, PipelineBlend::Translucent, WorldDepth::Tested)
-            .vertex_shader(vsh)
-            .cull(false)
-            .sampler(
-                "PuzzleTex",
-                Sampler::new(SamplerFilter::Linear, SamplerAddress::ClampToEdge),
-            )
-            .optional(),
-    );
+    let make = |id_str: &str, define: Option<&str>| {
+        let Ok(id) = Identifier::parse(id_str) else {
+            return;
+        };
+        let mut p = RenderPipeline::new(
+            id,
+            shader.clone(),
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        )
+        .vertex_shader(vsh.clone())
+        .cull(false)
+        .sampler(
+            "PuzzleTex",
+            Sampler::new(SamplerFilter::Linear, SamplerAddress::ClampToEdge),
+        )
+        .optional();
+        if let Some(def) = define {
+            p = p.define(def);
+        }
+        event.register(p);
+    };
+    make(PIPELINE_STANDARD_ID, None);
+    make(PIPELINE_VIVID_ID, Some("SHADER_VIVID"));
+    make(PIPELINE_BLOOM_ID, Some("SHADER_BLOOM"));
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PipelineSet {
+    pub standard: Option<RenderPipelineRef>,
+    pub vivid: Option<RenderPipelineRef>,
+    pub bloom: Option<RenderPipelineRef>,
+}
+
+impl PipelineSet {
+    pub fn pick(&self, profile: ShaderProfile) -> Option<RenderPipelineRef> {
+        match profile {
+            ShaderProfile::Standard => self.standard.or(self.vivid).or(self.bloom),
+            ShaderProfile::Vivid => self.vivid.or(self.standard).or(self.bloom),
+            ShaderProfile::Bloom => self.bloom.or(self.vivid).or(self.standard),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.standard.is_none() && self.vivid.is_none() && self.bloom.is_none()
+    }
 }
 
 #[derive(Default)]
 pub struct RenderState {
-    pub pipeline: Option<RenderPipelineRef>,
+    pub pipelines: PipelineSet,
     uploaded_revision: u64,
     vertex_bytes: Vec<u8>,
     full_vertex_bytes: Vec<u8>,
@@ -51,10 +87,17 @@ pub struct RenderState {
     gather_scratch: Vec<([f64; 3], f32, u32)>,
 }
 
-pub fn resolve_pipeline(render_assets: &dyn mod_api::RenderAssets) -> Option<RenderPipelineRef> {
-    Identifier::parse(PIPELINE_ID)
-        .ok()
-        .and_then(|id| render_assets.render_pipeline(&id).ok())
+pub fn resolve_pipelines(render_assets: &dyn mod_api::RenderAssets) -> PipelineSet {
+    let get = |id_str: &str| {
+        Identifier::parse(id_str)
+            .ok()
+            .and_then(|id| render_assets.render_pipeline(&id).ok())
+    };
+    PipelineSet {
+        standard: get(PIPELINE_STANDARD_ID),
+        vivid: get(PIPELINE_VIVID_ID),
+        bloom: get(PIPELINE_BLOOM_ID),
+    }
 }
 
 pub fn upload_dynamic_unlocked(
@@ -80,8 +123,8 @@ pub fn upload_dynamic_unlocked(
 }
 
 impl RenderState {
-    pub fn refresh_pipeline(&mut self, render_assets: &dyn mod_api::RenderAssets) {
-        self.pipeline = resolve_pipeline(render_assets);
+    pub fn refresh_pipelines(&mut self, render_assets: &dyn mod_api::RenderAssets) {
+        self.pipelines = resolve_pipelines(render_assets);
     }
 
     pub fn needs_upload(&self, revision: u64) -> bool {
@@ -164,8 +207,8 @@ impl RenderState {
         let full_pose = show.full_canvas_pose();
         let mut drew_textured = false;
 
-        // 1a. Interlocking jigsaw pieces (fades out smoothly if seamless finish activates).
-        if let Some(pipeline) = self.pipeline
+        // 1a. Interlocking jigsaw pieces (using the active Standard / Vivid / Bloom shader variant!).
+        if let Some(pipeline) = self.pipelines.pick(show.shader_profile)
             && self.uploaded_revision == show.texture_revision
         {
             if !poses.is_empty()
@@ -423,6 +466,48 @@ impl RenderState {
 
         if !self.world_quads.is_empty() {
             let _ = draw.quads(&self.world_quads);
+        }
+
+        // 3. Glowing 3D floating sky subtitle / synchronized LRC lyric underneath the sky canvas!
+        if let Some((line, alpha)) = show.active_subtitle() {
+            let text = Text::literal(line);
+            let width_px = draw.text_width(&text);
+            let total_h = show.cell_h * f32::from(show.puzzle.rows);
+            let sub_offset_down = total_h * 0.5 + (total_h * 0.14).clamp(1.2, 3.0);
+            let origin = [
+                show.canvas_center[0] - f64::from(show.up_axis[0] * sub_offset_down),
+                show.canvas_center[1] - f64::from(show.up_axis[1] * sub_offset_down),
+                show.canvas_center[2] - f64::from(show.up_axis[2] * sub_offset_down),
+            ];
+            let scale = (show.cell_w * 0.036).clamp(0.08, 0.24);
+            // Row-major 3x4 pose: x = right * scale, y = -up * scale (font y-down), z = -forward (reads from viewer side).
+            let r = show.right_axis;
+            let u = show.up_axis;
+            let f = show.forward_axis;
+            let pose = [
+                r[0] * scale,
+                -u[0] * scale,
+                -f[0] * scale,
+                0.0,
+                r[1] * scale,
+                -u[1] * scale,
+                -f[1] * scale,
+                0.0,
+                r[2] * scale,
+                -u[2] * scale,
+                -f[2] * scale,
+                0.0,
+            ];
+            let a8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+            if a8 > 8 {
+                let outline_a = ((a8 * 190) / 255).max(16);
+                let opts = WorldTextOptions::default()
+                    .with_at([-width_px * 0.5, 0.0])
+                    .with_color((a8 << 24) | 0xFF_F9E2)
+                    .with_glowing()
+                    .with_outline((outline_a << 24) | 0x5A_3A9E);
+                let _ = draw.text(origin, pose, &text, opts);
+            }
         }
     }
 }

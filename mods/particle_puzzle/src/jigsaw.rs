@@ -589,12 +589,14 @@ mod tests {
             &cfg,
             0.0,
             baked,
+            crate::subtitles::SubtitleTrack::default(),
+            0.0,
             1,
         );
-        // Step through launching -> assembling -> completed
-        for _ in 0..240 {
-            let (alive, _) = show.tick(0.1);
-            assert!(alive);
+        // Step through launching -> sub-clusters -> grand merge -> completed
+        for _ in 0..260 {
+            let out = show.tick(0.1);
+            assert!(out.alive);
         }
         assert_eq!(show.phase, ShowPhase::Completed);
 
@@ -603,7 +605,7 @@ mod tests {
         assert_eq!(show.phase, ShowPhase::Dissolving);
         let mut ended = false;
         for _ in 0..80 {
-            if !show.tick(0.1).0 {
+            if !show.tick(0.1).alive {
                 ended = true;
                 break;
             }

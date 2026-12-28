@@ -1,14 +1,11 @@
-//! Per-projector persistent configuration, image & custom music folder discovery.
+//! Per-projector persistent configuration, image & custom music folder discovery (`v0.3.0`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Special sentinel image name meaning "use the built-in starry crowned fox illustration".
 pub const BUILTIN_IMAGE: &str = "";
-/// Sentinel music key meaning "no background music".
 pub const MUSIC_NONE: &str = "none";
-/// Default romantic music disc when placing a brand-new projector.
 pub const DEFAULT_MUSIC: &str = "disc:minecraft:music_disc.otherside";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +39,6 @@ impl FacingMode {
         }
     }
 
-    /// Returns horizontal `(right_x, right_z, forward_x, forward_z)` unit vectors in world space.
     pub fn basis(self, fallback_yaw_deg: f32) -> ([f32; 2], [f32; 2]) {
         let yaw_rad = match self {
             Self::AutoPlayer => fallback_yaw_deg.to_radians(),
@@ -84,12 +80,60 @@ impl TiltPreset {
         }
     }
 
-    /// Downward pitch tilt in radians (tilts the top of the sky canvas slightly toward the viewer).
     pub fn radians(self) -> f32 {
         match self {
             Self::Vertical => 0.0,
             Self::Slight => 15.0_f32.to_radians(),
             Self::Medium => 30.0_f32.to_radians(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShaderProfile {
+    Standard,
+    #[default]
+    Vivid,
+    Bloom,
+}
+
+impl ShaderProfile {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Vivid,
+            Self::Vivid => Self::Bloom,
+            Self::Bloom => Self::Standard,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "原版标准",
+            Self::Vivid => "光影鲜艳",
+            Self::Bloom => "夜空泛光",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayMode {
+    #[default]
+    Single,
+    Slideshow,
+}
+
+impl PlayMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Single => Self::Slideshow,
+            Self::Slideshow => Self::Single,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "单张图片",
+            Self::Slideshow => "相册连播",
         }
     }
 }
@@ -113,17 +157,17 @@ impl DurationPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fast => "紧凑 (14秒)",
-            Self::Standard => "标准 (22秒)",
-            Self::Cinematic => "电影 (32秒)",
+            Self::Fast => "紧凑 (15秒)",
+            Self::Standard => "标准 (24秒)",
+            Self::Cinematic => "电影 (34秒)",
         }
     }
 
     pub fn assembly_seconds(self) -> f32 {
         match self {
-            Self::Fast => 14.0,
-            Self::Standard => 22.0,
-            Self::Cinematic => 32.0,
+            Self::Fast => 15.0,
+            Self::Standard => 24.0,
+            Self::Cinematic => 34.0,
         }
     }
 }
@@ -150,15 +194,17 @@ pub struct ProjectorConfig {
     pub forward_offset: f32,
     pub facing: FacingMode,
     pub tilt: TiltPreset,
+    pub shader_profile: ShaderProfile,
+    pub play_mode: PlayMode,
     pub duration: DurationPreset,
     pub fireworks: bool,
     pub auto_dissolve: bool,
     pub glow_border: bool,
-    /// Cross-fade away interior jigsaw seams once every piece locks into place.
     pub seamless_finish: bool,
-    /// Background music selector: `"none"`, `"disc:minecraft:..."`, or `"file:song.ogg"`.
+    pub subtitles: bool,
     pub music_key: String,
-    /// Synchronized launch / amethyst snap / firework sound effects.
+    /// Music volume percentage (`50`, `80`, or `100`).
+    pub music_volume: u8,
     pub sound_effects: bool,
 }
 
@@ -173,12 +219,16 @@ impl Default for ProjectorConfig {
             forward_offset: 14.0,
             facing: FacingMode::AutoPlayer,
             tilt: TiltPreset::Slight,
+            shader_profile: ShaderProfile::Vivid,
+            play_mode: PlayMode::Single,
             duration: DurationPreset::Standard,
             fireworks: true,
             auto_dissolve: false,
             glow_border: true,
             seamless_finish: true,
+            subtitles: true,
             music_key: DEFAULT_MUSIC.to_owned(),
+            music_volume: 80,
             sound_effects: true,
         }
     }
@@ -203,6 +253,14 @@ impl ProjectorConfig {
             self.rows,
             u16::from(self.cols) * u16::from(self.rows)
         )
+    }
+
+    pub fn cycle_music_volume(&mut self) {
+        self.music_volume = match self.music_volume {
+            0..=55 => 80,
+            56..=85 => 100,
+            _ => 50,
+        };
     }
 
     pub fn adjust_width(&mut self, delta: f32) {
@@ -275,7 +333,6 @@ impl ProjectorStore {
         self.save(config_dir);
     }
 
-    /// Return all known projector positions inside `dimension` (used for subtle idle crystal dust).
     pub fn positions_in(&self, dimension: &str) -> Vec<[i32; 3]> {
         let prefix = format!("{dimension}@");
         let mut out = Vec::new();
