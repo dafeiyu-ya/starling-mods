@@ -1,4 +1,4 @@
-# 星光画师 · 言灵绘笔（`sky_painter` v0.2.0）
+# 星光画师 · 言灵绘笔（`sky_painter` v0.2.1）
 
 **双笔合璧的 3D 虚空书画与言灵施法原生模组**：专为 Starling（Android）与 Sunrise（Rust Minecraft 26.3）打造。
 
