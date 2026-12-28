@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "A": "minecraft:amethyst_shard",
+    "F": "minecraft:feather",
+    "G": "minecraft:glowstone_dust",
+    "S": "minecraft:stick"
+  },
+  "pattern": [
+    " FA",
+    " SG",
+    "S  "
+  ],
+  "result": {
+    "count": 1,
+    "id": "sky_painter:light_brush"
+  }
+}

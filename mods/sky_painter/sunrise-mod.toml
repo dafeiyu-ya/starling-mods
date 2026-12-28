@@ -1,0 +1,11 @@
+id = "sky_painter"
+name = "星光画师 · 3D 空中绘光笔 (Sky Painter)"
+version = "0.1.0"
+description = "手持星光画笔在 3D 夜空自由挥毫作画：支持流光丝带/星尘光珠/四角星芒/极光星河 4 种 GLSL 柔光笔刷、左右镜像与六芒星阵对称绘制、轨迹动画重播、蓝图保存读取、光影防过曝与联机同步。"
+authors = ["dafeiyu-ya"]
+license = "PolyForm Shield 1.0.0"
+side = "both"
+
+[native]
+game = "26.3"
+sunrise = "45e8e0192dda58af0e0d7d4c2ea970db439089dc"
