@@ -992,11 +992,12 @@ fn push_full_curved_slab_vertices(
     let tg = ((pose.theme_rgb >> 8) & 0xFF) as f32 / 255.0;
     let tb = (pose.theme_rgb & 0xFF) as f32 / 255.0;
 
+    let back_fade = (pose.alpha.clamp(0.0, 1.0).powi(2) * 255.0).round() as u16;
     let back_color = [
         ((f32::from(rgb_gain) * (0.38 + tr * 0.24)).round() as u8),
         ((f32::from(rgb_gain) * (0.34 + tg * 0.24)).round() as u8),
         ((f32::from(rgb_gain) * (0.48 + tb * 0.28)).round() as u8),
-        ((u16::from(alpha_u8) * 175) / 255) as u8,
+        ((back_fade * 175) / 255) as u8,
     ];
     let rim_color = [
         ((f32::from(rgb_gain) * (0.72 + tr * 0.28))
@@ -1008,7 +1009,7 @@ fn push_full_curved_slab_vertices(
         ((f32::from(rgb_gain) * (0.78 + tb * 0.22))
             .clamp(0.0, 255.0)
             .round() as u8),
-        ((u16::from(alpha_u8) * 215) / 255) as u8,
+        ((back_fade * 215) / 255) as u8,
     ];
     let front_color = [rgb_gain, rgb_gain, rgb_gain, alpha_u8];
 
@@ -1152,8 +1153,8 @@ fn push_piece_quad_vertices(
         let back_r = ((u16::from(rgb_gain) * 140) / 255) as u8;
         let back_g = ((u16::from(rgb_gain) * 125) / 255) as u8;
         let back_b = ((u16::from(rgb_gain) * 185) / 255) as u8;
-        let back_a1 = ((u16::from(alpha_u8) * 120) / 255) as u8;
-        let back_a2 = ((u16::from(alpha_u8) * 165) / 255) as u8;
+        let back_a1 = ((u16::from(alpha_u8) * u16::from(alpha_u8) * 120) / (255 * 255)) as u8;
+        let back_a2 = ((u16::from(alpha_u8) * u16::from(alpha_u8) * 165) / (255 * 255)) as u8;
         if back_a1 > 6 {
             push_quad_bytes(
                 buf,

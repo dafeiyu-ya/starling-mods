@@ -29,8 +29,8 @@ use mod_api::{
     NeighborChangedEvent, PayloadId, PlayerDestroyedBlockEvent, RegisterClientCommandsEvent,
     RegisterRenderPipelinesEvent, Registrar, RegistrationContext, RemoveBlockEvent,
     RenderFramePreEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent,
-    SubmitCustomGeometryEvent, Text, ToClient, ToServer, UseItemEvent, UseItemOnEvent,
-    UseWithoutItemEvent,
+    SubmitCustomGeometryEvent, Text, ToClient, ToServer, TooltipEvent, UseItemEvent,
+    UseItemOnEvent, UseWithoutItemEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -280,6 +280,45 @@ pub(crate) fn stop_preview_if_only_previewing_unlocked(host: &dyn ClientHost) {
     }
 }
 
+/// When user steps music (`◀`/`▶`) while previewing, seamlessly switch preview to the new track!
+pub(crate) fn switch_preview_music_if_active_unlocked(host: &mut dyn ClientHost) {
+    let dir = host.config_dir().to_path_buf();
+    let (was_previewing, old_music, music_key, vol) = match SHARED.lock() {
+        Ok(mut sh) => {
+            if !sh.previewing_music {
+                return;
+            }
+            sh.previewing_music = false;
+            (
+                true,
+                sh.active_music.take(),
+                sh.editing.config.music_key.clone(),
+                sh.editing.config.music_volume,
+            )
+        }
+        Err(_) => return,
+    };
+    if !was_previewing {
+        return;
+    }
+    if let Some(music) = old_music {
+        music.stop(host);
+    }
+    if vol == 0 {
+        return;
+    }
+    if let Ok(Some(handle)) = audio::start_music(host, &dir, &music_key, vol)
+        && let Ok(mut sh) = SHARED.lock()
+    {
+        sh.active_music = Some(handle);
+        sh.previewing_music = true;
+        sh.editing.status_line = format!(
+            "正在试听：{}（音量 {vol}%）",
+            sh.editing.current_music_label()
+        );
+    }
+}
+
 /// Toggle music preview cleanly: clicking while previewing STOPS the music immediately!
 pub(crate) fn toggle_preview_music_unlocked(host: &mut dyn ClientHost) {
     let dir = host.config_dir().to_path_buf();
@@ -403,6 +442,8 @@ pub(crate) fn request_dissolve_show(host: &mut dyn ClientHost) {
         }
     }
     if let Ok(mut sh) = SHARED.lock() {
+        sh.bake_generation = sh.bake_generation.wrapping_add(1);
+        sh.pending_baked = None;
         sh.slideshow = None;
         if let Some(show) = &mut sh.active_show {
             show.begin_dissolve();
@@ -663,9 +704,16 @@ impl BlockPart for ProjectorBlockPart {
                 f64::from(pos[2]) + 0.5,
             ];
             audio::play_cue(client, audio::AudioCue::WandChime(center));
+            let _ = client.set_overlay_message(
+                Text::legacy(format!(
+                    "§e[星辰指挥棒] §a已绑定投影仪 ({}, {}, {}) §7· 右键开演 / 潜行右键设参",
+                    pos[0], pos[1], pos[2]
+                )),
+                false,
+            );
             if show_tips {
                 let _ = client.chat_line(Text::literal(format!(
-                    "§e[星辰指挥棒]§r 已绑定投影仪 ({}, {}, {})！现在可以在远处右键挥棒遥控开演 / 切图 / 谢幕。",
+                    "§e[星辰指挥棒]§r 已绑定投影仪 ({}, {}, {})！现在可以在远处右键挥棒遥控开演 / 切图 / 谢幕，潜行右键可远程设参。",
                     pos[0], pos[1], pos[2]
                 )));
             }
@@ -730,6 +778,26 @@ struct ShowWandItemPart;
 
 #[mod_api::sunrise_part]
 impl ItemPart for ShowWandItemPart {
+    fn tooltip(&self, _host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
+        let bound_line = SHARED
+            .lock()
+            .ok()
+            .and_then(|sh| sh.store.bound_projector.clone())
+            .map(|(_, [x, y, z])| format!("§a已绑定投影仪：({x}, {y}, {z})"))
+            .unwrap_or_else(|| "§c尚未绑定投影仪（请先右键投影仪方块）".to_owned());
+        event.lines.push((Text::legacy(bound_line), u32::MAX));
+        event
+            .lines
+            .push((Text::legacy("§7右键投影仪方块：绑定遥控目标"), u32::MAX));
+        event.lines.push((
+            Text::legacy("§7右键空气：远程开演 / 切下一张 / 谢幕"),
+            u32::MAX,
+        ));
+        event
+            .lines
+            .push((Text::legacy("§7潜行右键空气：远程打开设置面板"), u32::MAX));
+    }
+
     fn use_item(
         &self,
         host: HostSide<'_>,
@@ -742,8 +810,13 @@ impl ItemPart for ShowWandItemPart {
             return Some(InteractionResult::Success);
         };
         let dir = client.config_dir().to_path_buf();
+        let sneaking = client
+            .vanilla_key_mapping("key.sneak")
+            .and_then(|k| k.is_down(client))
+            .unwrap_or(false);
 
         enum WandAction {
+            OpenSettings,
             Start {
                 dim: String,
                 pos: [i32; 3],
@@ -761,59 +834,81 @@ impl ItemPart for ShowWandItemPart {
             let sh = &mut *guard;
             sh.ensure_store_loaded(&dir);
             let cam = sh.last_camera_pos;
-            let has_multi_slide = sh.slideshow.as_ref().is_some_and(|s| s.playlist.len() > 1);
-            let (act, tips) = if let Some(show) = &mut sh.active_show {
-                let t = sh
-                    .store
-                    .get(&show.dimension, show.projector_pos)
-                    .show_chat_tips;
-                let a = match show.phase {
-                    ShowPhase::Dissolving => WandAction::Stop,
-                    ShowPhase::Completed
-                        if show.play_mode == PlayMode::Slideshow && has_multi_slide =>
-                    {
-                        WandAction::NextSlide
-                    }
-                    ShowPhase::Assembling | ShowPhase::Completed => WandAction::Dissolve,
+            let Some((bdim, bpos)) = sh.store.bound_projector.clone() else {
+                return {
+                    drop(guard);
+                    audio::play_cue(client, audio::AudioCue::WandDenied(cam));
+                    let _ = client.set_overlay_message(
+                        Text::legacy(
+                            "§e[星辰指挥棒] §c尚未绑定投影仪，请先右键投影仪方块进行绑定！",
+                        ),
+                        false,
+                    );
+                    Some(InteractionResult::Success)
                 };
-                (a, t)
-            } else {
-                let (dim, pos) = if let Some((bdim, bpos)) = sh.store.bound_projector.clone() {
-                    (bdim, bpos)
-                } else if let Some(first) = sh.store.first_in(&sh.last_dimension) {
-                    (sh.last_dimension.clone(), first)
-                } else {
-                    (
-                        sh.last_dimension.clone(),
-                        [
-                            cam[0].floor() as i32,
-                            cam[1].floor() as i32,
-                            cam[2].floor() as i32,
-                        ],
-                    )
-                };
-                let cfg = sh.store.get(&dim, pos);
-                let t = cfg.show_chat_tips;
-                (WandAction::Start { dim, pos, cfg }, t)
             };
-            (act, cam, tips)
+            let bound_cfg = sh.store.get(&bdim, bpos);
+            let tips = bound_cfg.show_chat_tips;
+            if sneaking {
+                sh.prepare_editor_for(&dir, &bdim, bpos);
+                (WandAction::OpenSettings, cam, tips)
+            } else {
+                let has_multi_slide = sh.slideshow.as_ref().is_some_and(|s| s.playlist.len() > 1);
+                let act = if let Some(show) = &mut sh.active_show {
+                    match show.phase {
+                        ShowPhase::Dissolving => WandAction::Stop,
+                        ShowPhase::Completed
+                            if show.play_mode == PlayMode::Slideshow && has_multi_slide =>
+                        {
+                            WandAction::NextSlide
+                        }
+                        ShowPhase::Assembling | ShowPhase::Completed => WandAction::Dissolve,
+                    }
+                } else {
+                    WandAction::Start {
+                        dim: bdim,
+                        pos: bpos,
+                        cfg: bound_cfg,
+                    }
+                };
+                (act, cam, tips)
+            }
         };
 
-        audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
         match action {
+            WandAction::OpenSettings => {
+                audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
+                upload_preview_if_dirty_unlocked(client);
+                client.mod_screen_open(MOD_ID);
+                let _ = client.set_overlay_message(
+                    Text::legacy("§e[星辰指挥棒] §f已远程打开投影仪设置面板"),
+                    false,
+                );
+            }
             WandAction::Start { dim, pos, cfg } => {
+                audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 match request_trigger_show(client, &dim, pos, &cfg) {
                     Ok(Some(msg)) => {
                         let _ = client.chat_line(Text::literal(msg));
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        let _ = client.set_overlay_message(
+                            Text::legacy("§e[星辰指挥棒] §f已远程启动夜空拼图演出"),
+                            false,
+                        );
+                    }
                     Err(err) => {
                         let _ = client.chat_line(Text::literal(format!("§c[星辰指挥棒] {err}")));
                     }
                 }
             }
             WandAction::NextSlide => {
+                audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 request_next_slide(client);
+                let _ = client.set_overlay_message(
+                    Text::legacy("§e[星辰指挥棒] §f正在丝滑切入下一张相册图片…"),
+                    false,
+                );
                 if show_tips {
                     let _ = client.chat_line(Text::literal(
                         "§e[星辰指挥棒]§r 正在丝滑切入下一张相册图片…",
@@ -821,14 +916,24 @@ impl ItemPart for ShowWandItemPart {
                 }
             }
             WandAction::Dissolve => {
+                audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 request_dissolve_show(client);
+                let _ = client.set_overlay_message(
+                    Text::legacy("§e[星辰指挥棒] §f已远程触发夜空谢幕"),
+                    false,
+                );
                 if show_tips {
                     let _ =
                         client.chat_line(Text::literal("§e[星辰指挥棒]§r 已远程触发夜空谢幕！"));
                 }
             }
             WandAction::Stop => {
+                audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 request_stop_show(client);
+                let _ = client.set_overlay_message(
+                    Text::legacy("§e[星辰指挥棒] §f已停止当前演出与音乐"),
+                    false,
+                );
                 if show_tips {
                     let _ = client
                         .chat_line(Text::literal("§e[星辰指挥棒]§r 已停止当前演出与背景音乐。"));
@@ -949,7 +1054,7 @@ impl Hooks for ParticlePuzzleMod {
         _host: &mut dyn ClientHost,
         event: &mut RegisterClientCommandsEvent<'_>,
     ) {
-        let help = "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle text <字幕> | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open";
+        let help = "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle text <字幕> | /puzzle hold | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open";
         event
             .commands
             .push(Command::new("puzzle").executes_client(move |host, _| {
@@ -1090,6 +1195,8 @@ impl Hooks for ParticlePuzzleMod {
                 }
                 ACTION_DISSOLVE => {
                     if let Ok(mut sh) = SHARED.lock() {
+                        sh.bake_generation = sh.bake_generation.wrapping_add(1);
+                        sh.pending_baked = None;
                         sh.slideshow = None;
                         if let Some(show) = &mut sh.active_show {
                             show.begin_dissolve();
@@ -1373,6 +1480,29 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
                 format!("§e[粒子拼图]§r 已设置夜空字幕为：「{new_text}」")
             }
         }
+        "hold" => {
+            let held = SHARED
+                .lock()
+                .ok()
+                .and_then(|mut sh| sh.active_show.as_mut().map(|s| s.toggle_hold()));
+            match held {
+                Some(true) => {
+                    let _ = host.set_overlay_message(
+                        Text::legacy("§e[粒子拼图] §a已定格当前成画（可自由飞行拍照，再点定格恢复）"),
+                        false,
+                    );
+                    "§e[粒子拼图]§r 已定格当前成画，可自由飞行拍大片！再次执行 /puzzle hold 恢复自动连播。".to_owned()
+                }
+                Some(false) => {
+                    let _ = host.set_overlay_message(
+                        Text::legacy("§e[粒子拼图] §f已恢复自动播放"),
+                        false,
+                    );
+                    "§e[粒子拼图]§r 已取消定格，恢复自动连播。".to_owned()
+                }
+                None => "§e[粒子拼图]§r 当前没有正在进行的演出。".to_owned(),
+            }
+        }
         "dissolve" => {
             request_dissolve_show(host);
             "§e[粒子拼图]§r 拼图已化作星尘消散。".to_owned()
@@ -1401,6 +1531,6 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             }
             "§c[粒子拼图] 无法打开设置界面".to_owned()
         }
-        _ => "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle text <字幕> | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open".to_owned(),
+        _ => "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle text <字幕> | /puzzle hold | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open".to_owned(),
     }
 }

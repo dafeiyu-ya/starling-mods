@@ -184,6 +184,8 @@ pub struct ActiveShow {
     rng: u64,
     launched_cue: bool,
     dissolve_cued: bool,
+    /// When true, pauses auto-advance / auto-dissolve on the completed 3D canvas for photo/video shooting!
+    pub slideshow_held: bool,
     slideshow_handoff_at: Option<f32>,
     slideshow_dispatched: bool,
     firework_cooldown: f32,
@@ -518,6 +520,7 @@ impl ActiveShow {
             rng,
             launched_cue: false,
             dissolve_cued: false,
+            slideshow_held: false,
             slideshow_handoff_at: None,
             slideshow_dispatched: false,
             firework_cooldown: 2.2,
@@ -550,11 +553,25 @@ impl ActiveShow {
         self.particles.extend(old);
     }
 
+    /// Toggle hold/freeze on the completed 3D artwork (returns the new `held` state).
+    pub fn toggle_hold(&mut self) -> bool {
+        self.slideshow_held = !self.slideshow_held;
+        if !self.slideshow_held
+            && self.play_mode == PlayMode::Slideshow
+            && self.phase == ShowPhase::Completed
+            && self.elapsed >= self.completed_at + 3.2
+        {
+            self.trigger_slideshow_handoff();
+        }
+        self.slideshow_held
+    }
+
     /// Initiate a graceful dissolve-to-next-slide transition (auto or wand-triggered).
     pub fn trigger_slideshow_handoff(&mut self) {
         if self.slideshow_handoff_at.is_some() || self.slideshow_dispatched {
             return;
         }
+        self.slideshow_held = false;
         self.slideshow_handoff_at = Some(self.elapsed);
         self.begin_dissolve();
     }
@@ -802,12 +819,14 @@ impl ActiveShow {
                 advance_slideshow = true;
             }
         } else if self.play_mode == PlayMode::Slideshow
+            && !self.slideshow_held
             && self.phase == ShowPhase::Completed
             && !self.slideshow_dispatched
             && self.elapsed >= self.completed_at + 3.2
         {
             self.trigger_slideshow_handoff();
         } else if self.play_mode == PlayMode::Single
+            && !self.slideshow_held
             && self.phase == ShowPhase::Completed
             && self.auto_dissolve
             && self.elapsed >= self.completed_at + 14.0

@@ -146,9 +146,15 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     let row_h = 20.0;
     let row_gap = 26.0;
 
-    let (snap, previewing) = SHARED
+    let (snap, previewing, is_held) = SHARED
         .lock()
-        .map(|s| (s.editing.clone(), s.previewing_music))
+        .map(|s| {
+            (
+                s.editing.clone(),
+                s.previewing_music,
+                s.active_show.as_ref().is_some_and(|a| a.slideshow_held),
+            )
+        })
         .unwrap_or_default();
     let cfg = snap.config.clone();
 
@@ -225,6 +231,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 sh.editing.step_music(-1);
                 sh.save_editing(host.config_dir());
             }
+            crate::switch_preview_music_if_active_unlocked(host);
             request_refresh();
         },
     ));
@@ -236,6 +243,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 sh.editing.step_music(1);
                 sh.save_editing(host.config_dir());
             }
+            crate::switch_preview_music_if_active_unlocked(host);
             request_refresh();
         },
     ));
@@ -247,6 +255,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 sh.editing.step_music(1);
                 sh.save_editing(host.config_dir());
             }
+            crate::switch_preview_music_if_active_unlocked(host);
             request_refresh();
         },
     ));
@@ -274,11 +283,11 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     let sub_disp_w = (lay.w - paste_w - clear_w - color_btn_w - 12.0).max(110.0);
 
     let sub_preview = if cfg.custom_text.trim().is_empty() {
-        "字幕：无（粘贴或/puzzle text）".to_owned()
+        "字幕：无（点此切模板或粘贴）".to_owned()
     } else {
         let trimmed = cfg.custom_text.trim();
-        let short: String = trimmed.chars().take(12).collect();
-        if trimmed.chars().count() > 12 {
+        let short: String = trimmed.chars().take(11).collect();
+        if trimmed.chars().count() > 11 {
             format!("字幕：{short}…")
         } else {
             format!("字幕：{short}")
@@ -288,11 +297,41 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     event.widgets.add_button(Button::new(
         [lay.x0, y3, sub_disp_w, row_h],
         Text::literal(sub_preview),
-        move |_, _| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.status_line =
-                    "复制任意中文点「粘贴」，或在聊天栏输 /puzzle text 文字（多句用 | 分隔）"
-                        .to_owned();
+        move |_, host| {
+            const PRESETS: &[&str] = &[
+                "",
+                "祝你生日快乐，岁岁常欢愉",
+                "星河滚烫，你是人间理想",
+                "新年快乐，万事顺遂",
+                "愿此间星海，永远为你闪耀",
+            ];
+            if let Ok(mut guard) = SHARED.lock() {
+                let sh = &mut *guard;
+                let cur = sh.editing.config.custom_text.trim();
+                let next_idx = PRESETS
+                    .iter()
+                    .position(|&p| p == cur)
+                    .map_or(1, |i| (i + 1) % PRESETS.len());
+                let chosen = PRESETS[next_idx];
+                sh.editing.config.custom_text = chosen.to_owned();
+                sh.editing.config.subtitles = true;
+                sh.save_editing(host.config_dir());
+                let img = sh.editing.config.image_name.clone();
+                let mus = sh.editing.config.music_key.clone();
+                if let Some(show) = &mut sh.active_show {
+                    let track = crate::subtitles::SubtitleTrack::load(
+                        host.config_dir(),
+                        chosen,
+                        &img,
+                        &mus,
+                    );
+                    show.set_live_subtitle(track);
+                }
+                sh.editing.status_line = if chosen.is_empty() {
+                    "字幕已切回留空（可点「粘贴」或聊天栏 /puzzle text 自定义）".to_owned()
+                } else {
+                    format!("已切换快捷模板：{chosen}")
+                };
             }
             request_refresh();
         },
@@ -377,13 +416,13 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
 
-    // ---- Row 4: Launch Mode (Firework / Beam) + Shader-Calibrated Brightness ----
+    // ---- Row 4: Launch Mode + Rhythm Duration + Shader-Calibrated Brightness (3 clean buttons) ----
     let y4 = y3 + row_gap;
-    let half_w = ((lay.w - 8.0) * 0.5).floor();
-    let rx = lay.x0 + half_w + 8.0;
+    let r4_gap = 6.0;
+    let r4_w = ((lay.w - r4_gap * 2.0) / 3.0).floor();
 
     event.widgets.add_button(Button::new(
-        [lay.x0, y4, half_w, row_h],
+        [lay.x0, y4, r4_w, row_h],
         Text::literal(format!("模式：{}", cfg.launch_style.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -395,7 +434,19 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [rx, y4, half_w, row_h],
+        [lay.x0 + r4_w + r4_gap, y4, r4_w, row_h],
+        Text::literal(format!("节奏：{}", cfg.duration.short_label())),
+        move |state, host| {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.editing.config.duration = sh.editing.config.duration.next();
+                let lbl = sh.editing.config.duration.short_label();
+                sh.save_editing(host.config_dir());
+                state.message = Text::literal(format!("节奏：{lbl}"));
+            }
+        },
+    ));
+    event.widgets.add_button(Button::new(
+        [lay.x0 + (r4_w + r4_gap) * 2.0, y4, r4_w, row_h],
         Text::literal(format!("亮度：{}", cfg.brightness.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -470,9 +521,9 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
 
-    // ---- Bottom Action Bar ----
-    let trigger_w = (lay.w * 0.38).floor();
-    let act_w = ((lay.w - trigger_w - 12.0) / 3.0).floor();
+    // ---- Bottom Action Bar (Start | Hold/Resume | Finale | Stop | Close) ----
+    let trigger_w = (lay.w * 0.28).floor();
+    let act_w = ((lay.w - trigger_w - 16.0) / 4.0).floor();
 
     event.widgets.add_button(Button::new(
         [lay.x0, lay.footer_y, trigger_w, row_h],
@@ -509,6 +560,38 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     ));
     event.widgets.add_button(Button::new(
         [lay.x0 + trigger_w + 4.0, lay.footer_y, act_w, row_h],
+        Text::literal(if is_held { "▶ 继续" } else { "⏸ 定格" }),
+        move |state, host| {
+            let held = SHARED
+                .lock()
+                .ok()
+                .and_then(|mut sh| sh.active_show.as_mut().map(|s| s.toggle_hold()));
+            match held {
+                Some(true) => {
+                    state.message = Text::literal("▶ 继续");
+                    let _ = host.set_overlay_message(
+                        Text::legacy("§e[粒子拼图] §a已定格当前成画，可自由飞行拍照"),
+                        false,
+                    );
+                }
+                Some(false) => {
+                    state.message = Text::literal("⏸ 定格");
+                    let _ = host.set_overlay_message(
+                        Text::legacy("§e[粒子拼图] §f已取消定格，恢复自动连播"),
+                        false,
+                    );
+                }
+                None => {
+                    let _ = host.set_overlay_message(
+                        Text::legacy("§e[粒子拼图] §7当前没有进行中的演出可定格"),
+                        false,
+                    );
+                }
+            }
+        },
+    ));
+    event.widgets.add_button(Button::new(
+        [lay.x0 + trigger_w + act_w + 8.0, lay.footer_y, act_w, row_h],
         Text::literal("✦ 谢幕"),
         move |_, host| {
             crate::request_dissolve_show(host);
@@ -516,7 +599,12 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + trigger_w + act_w + 8.0, lay.footer_y, act_w, row_h],
+        [
+            lay.x0 + trigger_w + act_w * 2.0 + 12.0,
+            lay.footer_y,
+            act_w,
+            row_h,
+        ],
         Text::literal("■ 停止"),
         move |_, host| {
             crate::request_stop_show(host);
@@ -525,7 +613,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     ));
     event.widgets.add_button(Button::new(
         [
-            lay.x0 + trigger_w + act_w * 2.0 + 12.0,
+            lay.x0 + trigger_w + act_w * 3.0 + 16.0,
             lay.footer_y,
             act_w,
             row_h,

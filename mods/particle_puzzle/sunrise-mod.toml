@@ -1,7 +1,7 @@
 id = "particle_puzzle"
 name = "粒子拼图投影仪 (Particle Puzzle)"
-version = "0.7.0"
-description = "3D 粒子拼图投影仪：成画升级为 3D 微弧环幕水晶立体厚板画卷（含实体四边厚度侧壁与 360° 玻璃背板）、移除成画扫光、设置面板异步缩略图零卡顿、后台异步烘焙与默认静默观演、星辰指挥棒远程遥控与光影防过曝。"
+version = "0.8.0"
+description = "3D 粒子拼图投影仪：修复4项底层细节Bug、星辰指挥棒强制绑定校验+潜行右键远程设参+中文悬浮说明+ActionBar轻提示、相册一键定格拍照、节日快捷字幕模板、节奏档位一键切换与3D微弧水晶立体画卷。"
 authors = ["dafeiyu-ya"]
 license = "PolyForm Shield 1.0.0"
 side = "both"

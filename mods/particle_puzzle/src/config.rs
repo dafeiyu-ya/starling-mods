@@ -292,6 +292,14 @@ impl DurationPreset {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Fast => "紧凑",
+            Self::Standard => "标准",
+            Self::Cinematic => "电影",
+        }
+    }
+
     pub fn assembly_seconds(self) -> f32 {
         match self {
             Self::Fast => 15.0,
@@ -536,6 +544,7 @@ impl ProjectorStore {
         out
     }
 
+    #[allow(dead_code)]
     pub fn first_in(&self, dimension: &str) -> Option<[i32; 3]> {
         self.projectors_with_theme_in(dimension)
             .first()
@@ -545,10 +554,6 @@ impl ProjectorStore {
 
 pub fn puzzle_directories(config_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(game_dir) = config_dir.parent() {
-        dirs.push(game_dir.join("puzzles"));
-    }
-    dirs.push(config_dir.join("particle_puzzle").join("puzzles"));
     #[cfg(target_os = "android")]
     {
         for shared in [
@@ -560,6 +565,16 @@ pub fn puzzle_directories(config_dir: &Path) -> Vec<PathBuf> {
                 dirs.push(p);
             }
         }
+    }
+    if let Some(game_dir) = config_dir.parent() {
+        let p = game_dir.join("puzzles");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    let fallback = config_dir.join("particle_puzzle").join("puzzles");
+    if !dirs.contains(&fallback) {
+        dirs.push(fallback);
     }
     dirs
 }

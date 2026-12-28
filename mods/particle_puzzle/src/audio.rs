@@ -33,6 +33,7 @@ pub enum AudioCue {
     FireworkBlast([f64; 3]),
     ShowComplete([f64; 3]),
     WandChime([f64; 3]),
+    WandDenied([f64; 3]),
 }
 
 /// Active music handle (vanilla disc `SoundRef` or custom `AudioStreamRef` with silky fade-out).
@@ -227,6 +228,15 @@ pub fn play_cue(host: &dyn ClientHost, cue: AudioCue) {
             chime.relative = true;
             let _ = host.play_local_sound(&chime, 0);
         }
+        AudioCue::WandDenied(pos) => {
+            let mut deny =
+                SoundPlay::at("minecraft:block.note_block.bass", SoundSource::Players, pos);
+            deny.volume = 0.65;
+            deny.pitch = 0.72;
+            deny.attenuation = SoundAttenuation::None;
+            deny.relative = true;
+            let _ = host.play_local_sound(&deny, 0);
+        }
     }
 }
 
@@ -352,7 +362,7 @@ impl OggClipStream {
     }
 
     fn refill_one_packet(&mut self) -> bool {
-        for _ in 0..8 {
+        for _ in 0..64 {
             match self.format.next_packet() {
                 Ok(packet) => {
                     if packet.track_id() != self.track_id {
@@ -383,8 +393,31 @@ impl OggClipStream {
                             }
                         }
                         Err(SymphoniaError::DecodeError(_)) => continue,
+                        Err(SymphoniaError::ResetRequired) => {
+                            if let Some(track) = self.format.default_track()
+                                && let Ok(dec) = symphonia::default::get_codecs()
+                                    .make(&track.codec_params, &DecoderOptions::default())
+                            {
+                                self.decoder = dec;
+                                self.track_id = track.id;
+                                continue;
+                            }
+                            break;
+                        }
                         Err(_) => break,
                     }
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    if let Some(track) = self.format.default_track()
+                        && let Ok(dec) = symphonia::default::get_codecs()
+                            .make(&track.codec_params, &DecoderOptions::default())
+                    {
+                        self.decoder = dec;
+                        self.track_id = track.id;
+                        continue;
+                    }
+                    self.eof = true;
+                    return false;
                 }
                 Err(SymphoniaError::IoError(err))
                     if err.kind() == std::io::ErrorKind::UnexpectedEof =>
