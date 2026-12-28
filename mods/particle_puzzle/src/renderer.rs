@@ -175,12 +175,12 @@ impl RenderState {
         self.uploaded_revision = revision;
     }
 
-    /// Draw silky glowing violet-gold idle crystal motes above nearby known projectors.
+    /// Draw silky glowing theme-colored idle crystal motes above nearby known projectors.
     pub fn submit_idle_projectors(
         &mut self,
         view: &WorldRenderView<'_>,
         draw: &mut dyn WorldDrawContext,
-        projectors: &[[i32; 3]],
+        projectors: &[([i32; 3], u32)],
     ) {
         if projectors.is_empty() {
             return;
@@ -191,7 +191,7 @@ impl RenderState {
         self.additive_particle_bytes.clear();
         self.fallback_quads.clear();
 
-        for &[bx, by, bz] in projectors {
+        for &([bx, by, bz], theme_rgb) in projectors {
             let ox = f64::from(bx) + 0.5;
             let oy = f64::from(by) + 1.08;
             let oz = f64::from(bz) + 0.5;
@@ -212,11 +212,11 @@ impl RenderState {
                     oz + f64::from(angle.sin() * r),
                 ];
                 let alpha = (phase * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-                let a8 = (alpha * 200.0).round() as u32;
+                let a8 = (alpha * 205.0).round() as u32;
                 if a8 > 8 {
-                    let rgb = if k % 2 == 0 { 0xFF_E89E } else { 0xBE_9AFF };
+                    let rgb = if k % 2 == 0 { 0xFF_ECE0 } else { theme_rgb };
                     let uv_v = if k == 0 { UV_STAR } else { UV_ORB };
-                    let sz = if k == 0 { 0.11 } else { 0.08 };
+                    let sz = if k == 0 { 0.12 } else { 0.085 };
                     if self.pipelines.glow_particle.is_some() {
                         push_gl_billboard(
                             &mut self.additive_particle_bytes,
@@ -353,6 +353,41 @@ impl RenderState {
 
         let use_glow_shader = self.pipelines.glow_particle.is_some();
         let use_lantern_shader = self.pipelines.soft_lantern.is_some();
+
+        // 2.0 Subtle sky star-chart corner guide markers while assembling + completion shimmer sweep!
+        if use_glow_shader {
+            for (pos, sz, argb) in show.guide_stars() {
+                let a8 = scale_a((argb >> 24) & 0xFF);
+                if a8 > 6 {
+                    push_gl_billboard(
+                        &mut self.additive_particle_bytes,
+                        cam,
+                        pos,
+                        cam_right,
+                        cam_up,
+                        sz,
+                        sz,
+                        UV_STAR,
+                        (a8 << 24) | (argb & 0x00FF_FFFF),
+                    );
+                }
+            }
+            if let Some((p0, p1, shimmer_a)) = show.completion_shimmer() {
+                let a8 = scale_a((shimmer_a * 175.0).round() as u32);
+                if a8 > 8 {
+                    push_gl_ribbon(
+                        &mut self.additive_particle_bytes,
+                        cam,
+                        cam_right,
+                        p0,
+                        p1,
+                        0.48,
+                        UV_STREAK,
+                        (a8 << 24) | 0xFF_F8DC,
+                    );
+                }
+            }
+        }
 
         // 2a. Optical laser projection beams (Beam mode)
         for beam in show.directed_beams() {

@@ -11,6 +11,10 @@ use mod_api::{
 };
 use std::fs::File;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -27,12 +31,16 @@ pub enum AudioCue {
     FireworkLaunch([f64; 3]),
     FireworkBlast([f64; 3]),
     ShowComplete([f64; 3]),
+    WandChime([f64; 3]),
 }
 
-/// Active music handle (either a vanilla disc `SoundRef` or a custom `AudioStreamRef`).
+/// Active music handle (vanilla disc `SoundRef` or custom `AudioStreamRef` with silky fade-out).
 pub enum ActiveMusic {
     Vanilla(SoundRef),
-    Stream(AudioStreamRef),
+    Stream {
+        _handle: AudioStreamRef,
+        fade_out: Arc<AtomicBool>,
+    },
 }
 
 impl ActiveMusic {
@@ -44,8 +52,9 @@ impl ActiveMusic {
                     let _ = sound.stop(host);
                 }
             }
-            Self::Stream(stream) => {
-                stream.stop();
+            Self::Stream { fade_out, .. } => {
+                // Trigger silky 0.75s linear fade-out inside `PcmClipStream::read` (no click!).
+                fade_out.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -83,14 +92,24 @@ pub fn start_music(
                     .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
             }
         }
+        let fade_out = Arc::new(AtomicBool::new(false));
         let spec = StreamSpec::new(SoundSource::Music, channels, sample_rate);
         let stream = host
             .open_audio_stream(
                 &spec,
-                Box::new(PcmClipStream::new(pcm, usize::from(channels))),
+                Box::new(PcmClipStream::new(
+                    pcm,
+                    usize::from(channels),
+                    sample_rate,
+                    true,
+                    Arc::clone(&fade_out),
+                )),
             )
             .map_err(|e| format!("无法打开音频流：{e:?}"))?;
-        return Ok(Some(ActiveMusic::Stream(stream)));
+        return Ok(Some(ActiveMusic::Stream {
+            _handle: stream,
+            fade_out,
+        }));
     }
     Ok(None)
 }
@@ -171,6 +190,18 @@ pub fn play_cue(host: &dyn ClientHost, cue: AudioCue) {
             chime.relative = true;
             let _ = host.play_local_sound(&chime, 0);
         }
+        AudioCue::WandChime(pos) => {
+            let mut chime = SoundPlay::at(
+                "minecraft:block.amethyst_block.chime",
+                SoundSource::Players,
+                pos,
+            );
+            chime.volume = 0.85;
+            chime.pitch = 1.45;
+            chime.attenuation = SoundAttenuation::None;
+            chime.relative = true;
+            let _ = host.play_local_sound(&chime, 0);
+        }
     }
 }
 
@@ -220,30 +251,87 @@ struct PcmClipStream {
     samples: Vec<i16>,
     cursor: usize,
     channels: usize,
+    looping: bool,
+    played_frames: usize,
+    fade_in_frames: usize,
+    fade_out: Arc<AtomicBool>,
+    fade_out_pos: Option<usize>,
+    fade_out_frames: usize,
 }
 
 impl PcmClipStream {
-    fn new(samples: Vec<i16>, channels: usize) -> Self {
+    fn new(
+        samples: Vec<i16>,
+        channels: usize,
+        sample_rate: u32,
+        looping: bool,
+        fade_out: Arc<AtomicBool>,
+    ) -> Self {
+        let sr = sample_rate.max(8_000) as usize;
         Self {
             samples,
             cursor: 0,
             channels: channels.max(1),
+            looping,
+            played_frames: 0,
+            fade_in_frames: (sr * 6) / 10,
+            fade_out,
+            fade_out_pos: None,
+            fade_out_frames: (sr * 75) / 100,
         }
     }
 }
 
 impl AudioStream for PcmClipStream {
     fn read(&mut self, pcm: &mut [i16]) -> usize {
-        if self.cursor >= self.samples.len() {
+        if self.samples.is_empty() {
+            return 0;
+        }
+        if self.fade_out_pos.is_none() && self.fade_out.load(Ordering::Relaxed) {
+            self.fade_out_pos = Some(0);
+        }
+        if let Some(pos) = self.fade_out_pos
+            && pos >= self.fade_out_frames
+        {
             return 0;
         }
         let max_frames = pcm.len() / self.channels;
-        let rem_frames = (self.samples.len() - self.cursor) / self.channels;
-        let frames = max_frames.min(rem_frames);
-        let n = frames * self.channels;
-        pcm[..n].copy_from_slice(&self.samples[self.cursor..self.cursor + n]);
-        self.cursor += n;
-        frames
+        let mut written = 0usize;
+        while written < max_frames {
+            if self.cursor + self.channels > self.samples.len() {
+                if self.looping && self.fade_out_pos.is_none() {
+                    self.cursor = 0;
+                } else {
+                    break;
+                }
+            }
+            let mut env = 1.0_f32;
+            if self.played_frames < self.fade_in_frames {
+                env *= self.played_frames as f32 / self.fade_in_frames.max(1) as f32;
+            }
+            if let Some(pos) = &mut self.fade_out_pos {
+                if *pos >= self.fade_out_frames {
+                    break;
+                }
+                env *= 1.0 - (*pos as f32 / self.fade_out_frames.max(1) as f32);
+                *pos += 1;
+            }
+            let dst_base = written * self.channels;
+            for ch in 0..self.channels {
+                let s = self.samples[self.cursor + ch];
+                pcm[dst_base + ch] = if env >= 0.999 {
+                    s
+                } else {
+                    (f32::from(s) * env)
+                        .round()
+                        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+                };
+            }
+            self.cursor += self.channels;
+            self.played_frames += 1;
+            written += 1;
+        }
+        written
     }
 }
 

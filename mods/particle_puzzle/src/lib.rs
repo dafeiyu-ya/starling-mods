@@ -17,18 +17,18 @@ pub mod renderer;
 pub mod subtitles;
 pub mod ui;
 
-use animation::ActiveShow;
+use animation::{ActiveShow, LiveParticle, ShowPhase};
 use audio::ActiveMusic;
 use config::{PlayMode, ProjectorConfig, ProjectorStore, projector_key};
 use mod_api::{
     BlockPart, BuildCreativeModeTabContentsEvent, ClientHost, ClientReloadHost,
     ClientResourcesReloadedEvent, ClientSetupContext, ClientSetupEvent, Command,
-    CommandArgumentValue, CreativeTabPlacement, CreativeTabVisibility, Hooks, Host, HostSide,
-    IPayloadContext, Identifier, InteractionResult, ItemStack, LevelWriteHost,
+    CommandArgumentValue, CreativeTabPlacement, CreativeTabVisibility, Hand, Hooks, Host, HostSide,
+    IPayloadContext, Identifier, InteractionResult, ItemKey, ItemPart, ItemStack, LevelWriteHost,
     NeighborChangedEvent, PayloadId, RegisterClientCommandsEvent, RegisterRenderPipelinesEvent,
     Registrar, RegistrationContext, RenderFramePreEvent, ScreenInitPostEvent,
-    ScreenRenderBackgroundEvent, SubmitCustomGeometryEvent, Text, ToClient, ToServer,
-    UseWithoutItemEvent,
+    ScreenRenderBackgroundEvent, SubmitCustomGeometryEvent, Text, ToClient, ToServer, UseItemEvent,
+    UseItemOnEvent, UseWithoutItemEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,7 +36,10 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub const MOD_ID: &str = "particle_puzzle";
 pub const PROJECTOR_BLOCK_ID: &str = "particle_puzzle:puzzle_projector";
+pub const SHOW_WAND_ITEM_ID: &str = "particle_puzzle:show_wand";
 pub const MANIFEST_TOML: &str = include_str!("../sunrise-mod.toml");
+
+static WAND_ITEM_KEY: OnceLock<ItemKey> = OnceLock::new();
 
 const ACTION_PLAY: u8 = 1;
 const ACTION_DISSOLVE: u8 = 2;
@@ -183,6 +186,12 @@ impl SharedState {
             );
         }
         let (src_w, src_h, src_rgba) = jigsaw::load_source_rgba(resolved.as_deref())?;
+        let theme_rgb = jigsaw::extract_theme_rgb(&src_rgba);
+        let mut stored_cfg = self.store.get(dimension, pos);
+        if stored_cfg.theme_rgb != theme_rgb {
+            stored_cfg.theme_rgb = theme_rgb;
+            self.store.set(dimension, pos, stored_cfg, config_dir);
+        }
         self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
         let rev = self.texture_revision;
         let aspect = (src_w as f32 / src_h.max(1) as f32).clamp(0.35, 3.0);
@@ -204,7 +213,7 @@ impl SharedState {
             &cfg.music_key,
         );
 
-        let show = ActiveShow::start(
+        let mut show = ActiveShow::start(
             dimension.to_owned(),
             pos,
             cfg,
@@ -214,6 +223,10 @@ impl SharedState {
             music_clock,
             rev,
         );
+        if keep_music && let Some(prev) = self.active_show.take() {
+            let carry: Vec<LiveParticle> = prev.particles;
+            show.absorb_lingering_particles(carry);
+        }
         self.active_show = Some(show);
         self.previewing_music = false;
         let old_music = if keep_music {
@@ -498,9 +511,16 @@ fn upload_preview_if_dirty_unlocked(host: &mut dyn ClientHost) {
         return;
     };
     let (w, h, rgba) = jigsaw::bake_preview_thumbnail(path.as_deref());
+    let theme_rgb = jigsaw::extract_theme_rgb(&rgba);
     let ok = renderer::upload_dynamic_unlocked(host, renderer::PREVIEW_TEX_ID, w, h, &rgba);
     if let Ok(mut sh) = SHARED.lock() {
         sh.editing.preview_ready = ok;
+        if sh.editing.config.theme_rgb != theme_rgb {
+            sh.editing.config.theme_rgb = theme_rgb;
+            if !sh.editing.dimension.is_empty() {
+                sh.save_editing(host.config_dir());
+            }
+        }
     }
 }
 
@@ -511,6 +531,41 @@ struct ProjectorBlockPart;
 
 #[mod_api::sunrise_part]
 impl BlockPart for ProjectorBlockPart {
+    fn use_item_on(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemOnEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let is_wand = event
+            .click
+            .stack
+            .is_some_and(|s| Some(s.item()) == WAND_ITEM_KEY.get().copied());
+        if !is_wand {
+            return None;
+        }
+        if let HostSide::Client(client) = host {
+            let dir = client.config_dir().to_path_buf();
+            let dim = event.click.dimension.key().id().to_owned();
+            let pos = event.click.pos;
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.ensure_store_loaded(&dir);
+                sh.store.set_bound(&dim, pos, &dir);
+            }
+            let center = [
+                f64::from(pos[0]) + 0.5,
+                f64::from(pos[1]) + 1.0,
+                f64::from(pos[2]) + 0.5,
+            ];
+            audio::play_cue(client, audio::AudioCue::WandChime(center));
+            let _ = client.chat_line(Text::literal(format!(
+                "§e[星辰指挥棒]§r 已绑定投影仪 ({}, {}, {})！现在可以在远处右键挥棒遥控开演 / 切图 / 谢幕。",
+                pos[0], pos[1], pos[2]
+            )));
+            return Some(InteractionResult::Success);
+        }
+        Some(InteractionResult::Success)
+    }
+
     fn use_without_item(
         &self,
         host: HostSide<'_>,
@@ -549,6 +604,105 @@ impl BlockPart for ProjectorBlockPart {
     }
 }
 
+struct ShowWandItemPart;
+
+#[mod_api::sunrise_part]
+impl ItemPart for ShowWandItemPart {
+    fn use_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        if event.hand != Hand::Main {
+            return None;
+        }
+        let HostSide::Client(client) = host else {
+            return Some(InteractionResult::Success);
+        };
+        let dir = client.config_dir().to_path_buf();
+
+        enum WandAction {
+            Start {
+                dim: String,
+                pos: [i32; 3],
+                cfg: ProjectorConfig,
+            },
+            NextSlide,
+            Dissolve,
+            Stop,
+        }
+
+        let (action, cam_pos) = {
+            let Ok(mut guard) = SHARED.lock() else {
+                return Some(InteractionResult::Success);
+            };
+            let sh = &mut *guard;
+            sh.ensure_store_loaded(&dir);
+            let cam = sh.last_camera_pos;
+            let has_multi_slide = sh.slideshow.as_ref().is_some_and(|s| s.playlist.len() > 1);
+            let act = if let Some(show) = &mut sh.active_show {
+                match show.phase {
+                    ShowPhase::Dissolving => WandAction::Stop,
+                    ShowPhase::Completed
+                        if show.play_mode == PlayMode::Slideshow && has_multi_slide =>
+                    {
+                        show.trigger_slideshow_handoff();
+                        WandAction::NextSlide
+                    }
+                    ShowPhase::Assembling | ShowPhase::Completed => WandAction::Dissolve,
+                }
+            } else {
+                let (dim, pos) = if let Some((bdim, bpos)) = sh.store.bound_projector.clone() {
+                    (bdim, bpos)
+                } else if let Some(first) = sh.store.first_in(&sh.last_dimension) {
+                    (sh.last_dimension.clone(), first)
+                } else {
+                    (
+                        sh.last_dimension.clone(),
+                        [
+                            cam[0].floor() as i32,
+                            cam[1].floor() as i32,
+                            cam[2].floor() as i32,
+                        ],
+                    )
+                };
+                let cfg = sh.store.get(&dim, pos);
+                WandAction::Start { dim, pos, cfg }
+            };
+            (act, cam)
+        };
+
+        audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
+        match action {
+            WandAction::Start { dim, pos, cfg } => {
+                match request_trigger_show(client, &dim, pos, &cfg) {
+                    Ok(msg) => {
+                        let _ = client.chat_line(Text::literal(msg));
+                    }
+                    Err(err) => {
+                        let _ = client.chat_line(Text::literal(format!("§c[星辰指挥棒] {err}")));
+                    }
+                }
+            }
+            WandAction::NextSlide => {
+                let _ = client.chat_line(Text::literal(
+                    "§e[星辰指挥棒]§r 正在丝滑切入下一张相册图片…",
+                ));
+            }
+            WandAction::Dissolve => {
+                request_dissolve_show(client);
+                let _ = client.chat_line(Text::literal("§e[星辰指挥棒]§r 已远程触发夜空谢幕！"));
+            }
+            WandAction::Stop => {
+                request_stop_show(client);
+                let _ =
+                    client.chat_line(Text::literal("§e[星辰指挥棒]§r 已停止当前演出与背景音乐。"));
+            }
+        }
+        Some(InteractionResult::Success)
+    }
+}
+
 #[derive(Default)]
 pub struct ParticlePuzzleMod;
 
@@ -561,6 +715,10 @@ impl Hooks for ParticlePuzzleMod {
     fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
         let projector = registrar.block_key(PROJECTOR_BLOCK_ID);
         registrar.block_part(projector, ProjectorBlockPart);
+
+        let wand = registrar.item_key(SHOW_WAND_ITEM_ID);
+        let _ = WAND_ITEM_KEY.set(wand);
+        registrar.item_part(wand, ShowWandItemPart);
 
         // Register bidirectional multiplayer sync payload!
         let (to_server, to_client) = registrar
@@ -601,15 +759,17 @@ impl Hooks for ParticlePuzzleMod {
             HostSide::Client(c) => c,
             HostSide::Server(s) => s,
         };
-        if let Ok(id) = Identifier::parse(PROJECTOR_BLOCK_ID)
-            && let Some(key) = base_host.item_key(&id)
-            && let Some(stack) = ItemStack::new(key, 1)
-        {
-            let _ = event.output.insert(
-                CreativeTabPlacement::Last,
-                stack,
-                CreativeTabVisibility::Both,
-            );
+        for item_id in [PROJECTOR_BLOCK_ID, SHOW_WAND_ITEM_ID] {
+            if let Ok(id) = Identifier::parse(item_id)
+                && let Some(key) = base_host.item_key(&id)
+                && let Some(stack) = ItemStack::new(key, 1)
+            {
+                let _ = event.output.insert(
+                    CreativeTabPlacement::Last,
+                    stack,
+                    CreativeTabVisibility::Both,
+                );
+            }
         }
     }
 
@@ -865,9 +1025,11 @@ impl Hooks for ParticlePuzzleMod {
         if sh.last_dimension != event.view.camera.dimension {
             sh.last_dimension = event.view.camera.dimension.clone();
         }
-        let idle_positions = sh.store.positions_in(&event.view.camera.dimension);
+        let idle_projectors = sh
+            .store
+            .projectors_with_theme_in(&event.view.camera.dimension);
         sh.render
-            .submit_idle_projectors(event.view, event.draw, &idle_positions);
+            .submit_idle_projectors(event.view, event.draw, &idle_projectors);
 
         if let Some(taken) = sh.active_show.take() {
             sh.render

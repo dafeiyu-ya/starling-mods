@@ -172,6 +172,7 @@ pub struct ActiveShow {
     rng: u64,
     launched_cue: bool,
     dissolve_cued: bool,
+    slideshow_handoff_at: Option<f32>,
     slideshow_dispatched: bool,
     firework_cooldown: f32,
     lantern_cooldown: f32,
@@ -472,6 +473,7 @@ impl ActiveShow {
             rng,
             launched_cue: false,
             dissolve_cued: false,
+            slideshow_handoff_at: None,
             slideshow_dispatched: false,
             firework_cooldown: 2.2,
             lantern_cooldown: 0.65,
@@ -488,6 +490,28 @@ impl ActiveShow {
             }
         }
         show
+    }
+
+    /// Inherit lingering dissolving stardust / firework particles from the previous slideshow photo
+    /// so transitions between album photos feel completely seamless with zero frame pops!
+    pub fn absorb_lingering_particles(&mut self, mut old: Vec<LiveParticle>) {
+        if old.is_empty() {
+            return;
+        }
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        if old.len() > room {
+            old.truncate(room);
+        }
+        self.particles.extend(old);
+    }
+
+    /// Initiate a graceful dissolve-to-next-slide transition (auto or wand-triggered).
+    pub fn trigger_slideshow_handoff(&mut self) {
+        if self.slideshow_handoff_at.is_some() || self.slideshow_dispatched {
+            return;
+        }
+        self.slideshow_handoff_at = Some(self.elapsed);
+        self.begin_dissolve();
     }
 
     /// Update subtitle live (from paste button or `/puzzle text`) and start revealing smoothly right away!
@@ -671,14 +695,19 @@ impl ActiveShow {
             }
         }
 
-        // Snappy 3.2s hold in Slideshow mode before launching the next photo!
-        if self.play_mode == PlayMode::Slideshow
+        // Smooth Slideshow handoff: gracefully dissolve the finished masterpiece first, then
+        // launch the next photo's firework salvo right inside the lingering stardust after 1.05s!
+        if let Some(handoff_t) = self.slideshow_handoff_at {
+            if !self.slideshow_dispatched && self.elapsed >= handoff_t + 1.05 {
+                self.slideshow_dispatched = true;
+                advance_slideshow = true;
+            }
+        } else if self.play_mode == PlayMode::Slideshow
             && self.phase == ShowPhase::Completed
             && !self.slideshow_dispatched
             && self.elapsed >= self.completed_at + 3.2
         {
-            self.slideshow_dispatched = true;
-            advance_slideshow = true;
+            self.trigger_slideshow_handoff();
         } else if self.play_mode == PlayMode::Single
             && self.phase == ShowPhase::Completed
             && self.auto_dissolve
@@ -699,6 +728,7 @@ impl ActiveShow {
         }
 
         let is_firework = self.launch_style == LaunchStyle::Firework;
+        let mut ground_ignitions: Vec<[f64; 3]> = Vec::new();
         let mut burst_flashes: Vec<([f64; 3], u32)> = Vec::new();
         let mut directed_pulses: Vec<([f64; 3], [f32; 3], u32)> = Vec::new();
         let mut scan_sparks: Vec<([f64; 3], u32)> = Vec::new();
@@ -709,9 +739,10 @@ impl ActiveShow {
         for track in &mut self.tracks {
             let accent = self.puzzle.pieces[track.piece_idx].accent_rgb;
 
-            // Firework rocket launch sound right when this piece's firework leaves the ground!
+            // Firework rocket launch sound + ground ignition fountain right when it leaves the ground!
             if is_firework && self.elapsed >= track.t_launch_start && !track.launch_cued {
                 track.launch_cued = true;
+                ground_ignitions.push(track.launch_origin);
                 if self.sound_effects {
                     cues.push(AudioCue::FireworkLaunch(track.launch_origin));
                 }
@@ -889,6 +920,10 @@ impl ActiveShow {
             }
         }
 
+        for origin in ground_ignitions {
+            self.spawn_ground_ignition(origin);
+        }
+
         for (pos, tint) in burst_flashes {
             if is_firework {
                 self.spawn_shockwave_ring(pos, tint);
@@ -1009,6 +1044,32 @@ impl ActiveShow {
             alive,
             advance_slideshow,
             cues,
+        }
+    }
+
+    fn spawn_ground_ignition(&mut self, origin: [f64; 3]) {
+        if self.particles.len() > MAX_PARTICLES - 16 {
+            return;
+        }
+        for k in 0..10 {
+            let ang = next_f32(&mut self.rng) * std::f32::consts::TAU;
+            let spd_h = 0.8 + next_f32(&mut self.rng) * 1.9;
+            let spd_y = 2.0 + next_f32(&mut self.rng) * 2.8;
+            self.particles.push(LiveParticle {
+                pos: origin,
+                vel: [ang.cos() * spd_h, spd_y, ang.sin() * spd_h],
+                gravity: -4.8,
+                drag: 0.93,
+                age: 0.0,
+                max_age: 0.35 + next_f32(&mut self.rng) * 0.25,
+                size: if k % 3 == 0 { 0.105 } else { 0.068 },
+                rgb: if k % 2 == 0 { 0xFF_F0A0 } else { 0xFF_A848 },
+                kind: if k % 3 == 0 {
+                    ParticleKind::StarSpark
+                } else {
+                    ParticleKind::Spark
+                },
+            });
         }
     }
 
@@ -1247,6 +1308,97 @@ impl ActiveShow {
             rgb: 0xFF_8C3A,
             kind: ParticleKind::Lantern,
         });
+    }
+
+    /// Subtle 4-corner star-chart guide markers while the sky puzzle is assembling (fades out at completion).
+    pub fn guide_stars(&self) -> Vec<([f64; 3], f32, u32)> {
+        if self.phase != ShowPhase::Assembling {
+            return Vec::new();
+        }
+        let fade_in = (self.elapsed / 0.8).clamp(0.0, 1.0);
+        let fade_out = ((self.completed_at - self.elapsed) / 1.2).clamp(0.0, 1.0);
+        let alpha = fade_in * fade_out;
+        if alpha <= 0.03 {
+            return Vec::new();
+        }
+        let half_w = self.cell_w * f32::from(self.puzzle.cols) * 0.5;
+        let half_h = self.cell_h * f32::from(self.puzzle.rows) * 0.5;
+        let pulse = 0.78 + 0.22 * (self.elapsed * 3.2).sin();
+        let a_corner = (alpha * pulse * 175.0).round() as u32;
+        let a_edge = (alpha * pulse * 95.0).round() as u32;
+        let mut out = Vec::with_capacity(12);
+        let at = |lr: f32, lu: f32| -> [f64; 3] {
+            [
+                self.canvas_center[0] + f64::from(self.right_axis[0] * lr + self.up_axis[0] * lu),
+                self.canvas_center[1] + f64::from(self.right_axis[1] * lr + self.up_axis[1] * lu),
+                self.canvas_center[2] + f64::from(self.right_axis[2] * lr + self.up_axis[2] * lu),
+            ]
+        };
+        for &(sx, sy) in &[(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            out.push((
+                at(sx * half_w, sy * half_h),
+                0.34,
+                (a_corner << 24) | 0xFF_F2BE,
+            ));
+        }
+        for &(sx, sy) in &[
+            (-0.5, 1.0),
+            (0.5, 1.0),
+            (-0.5, -1.0),
+            (0.5, -1.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+        ] {
+            out.push((
+                at(sx * half_w, sy * half_h),
+                0.17,
+                (a_edge << 24) | 0xC8_B8FF,
+            ));
+        }
+        out
+    }
+
+    /// Silky diagonal pearl-gold light shimmer sweeping across the newly unified canvas right at completion!
+    pub fn completion_shimmer(&self) -> Option<([f64; 3], [f64; 3], f32)> {
+        if self.phase != ShowPhase::Completed {
+            return None;
+        }
+        let since = self.elapsed - self.completed_at;
+        if !(0.0..=1.35).contains(&since) {
+            return None;
+        }
+        let t = ease_in_out_cubic((since / 1.35).clamp(0.0, 1.0));
+        let alpha = (t * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+        let half_w = self.cell_w * f32::from(self.puzzle.cols) * 0.5;
+        let half_h = self.cell_h * f32::from(self.puzzle.rows) * 0.5;
+        let breath = self.canvas_breath_offset();
+        // Diagonal line sweeping from bottom-left (-1..1) across to top-right
+        let s = -1.2 + t * 2.4;
+        let x0 = ((s - 0.55).clamp(-1.0, 1.0)) * half_w;
+        let y0 = ((s + 0.55).clamp(-1.0, 1.0)) * half_h;
+        let x1 = ((s + 0.55).clamp(-1.0, 1.0)) * half_w;
+        let y1 = ((s - 0.55).clamp(-1.0, 1.0)) * half_h;
+        let pt = |lr: f32, lu: f32| -> [f64; 3] {
+            [
+                self.canvas_center[0]
+                    + f64::from(
+                        self.right_axis[0] * lr + self.up_axis[0] * lu
+                            - self.forward_axis[0] * 0.14,
+                    ),
+                self.canvas_center[1]
+                    + f64::from(
+                        self.right_axis[1] * lr + self.up_axis[1] * lu
+                            - self.forward_axis[1] * 0.14
+                            + breath,
+                    ),
+                self.canvas_center[2]
+                    + f64::from(
+                        self.right_axis[2] * lr + self.up_axis[2] * lu
+                            - self.forward_axis[2] * 0.14,
+                    ),
+            ]
+        };
+        Some((pt(x0, y0), pt(x1, y1), alpha))
     }
 
     /// Active optical projection laser beams (Beam mode only; Firework mode uses rising rockets!).

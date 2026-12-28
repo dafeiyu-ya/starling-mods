@@ -92,6 +92,52 @@ pub fn bake_preview_thumbnail(path: Option<&Path>) -> (u32, u32, Vec<u8>) {
     (SIZE, SIZE, out)
 }
 
+/// Extract a vibrant dominant theme RGB (`0x00RRGGBB`) from an RGBA image so the ground
+/// projector block emits ambient crystal motes matching the selected picture's mood!
+pub fn extract_theme_rgb(rgba: &[u8]) -> u32 {
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut weight_total = 0.0_f64;
+
+    let mut i = 0usize;
+    while i + 3 < rgba.len() {
+        let a = f64::from(rgba[i + 3]) / 255.0;
+        if a > 0.35 {
+            let r = f64::from(rgba[i]);
+            let g = f64::from(rgba[i + 1]);
+            let b = f64::from(rgba[i + 2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = (max_c - min_c) / 255.0;
+            let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            // Strongly favor vivid, mid-bright hues over washed-out white/gray/black backgrounds
+            let w = a * (0.08 + sat * sat * 2.8) * (1.0 - (luma - 0.55).abs()).max(0.15);
+            sum_r += r * w;
+            sum_g += g * w;
+            sum_b += b * w;
+            weight_total += w;
+        }
+        i += 16; // stride 4 pixels for instant speed
+    }
+
+    if weight_total <= 0.01 {
+        return 0xB8_8CFF;
+    }
+    let mut r = (sum_r / weight_total).clamp(0.0, 255.0);
+    let mut g = (sum_g / weight_total).clamp(0.0, 255.0);
+    let mut b = (sum_b / weight_total).clamp(0.0, 255.0);
+    // Keep the ambient crystal glow luminous even for dark night photos
+    let peak = r.max(g).max(b).max(1.0);
+    if peak < 195.0 {
+        let lift = 215.0 / peak;
+        r = (r * lift).min(255.0);
+        g = (g * lift).min(255.0);
+        b = (b * lift).min(255.0);
+    }
+    ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32)
+}
+
 /// Load a player image from disk, or generate the built-in starry crowned fox art.
 pub fn load_source_rgba(path: Option<&Path>) -> Result<(u32, u32, Vec<u8>), String> {
     if let Some(p) = path {

@@ -2,6 +2,7 @@
   "title": "itemGroup.particle_puzzle.particle_puzzle",
   "icon": "particle_puzzle:puzzle_projector",
   "items": [
-    "particle_puzzle:puzzle_projector"
+    "particle_puzzle:puzzle_projector",
+    "particle_puzzle:show_wand"
   ]
 }

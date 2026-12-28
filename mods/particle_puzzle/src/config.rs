@@ -337,9 +337,11 @@ pub struct ProjectorConfig {
     pub seamless_finish: bool,
     pub subtitles: bool,
     pub music_key: String,
-    /// Music volume percentage (`50`, `80`, or `100`).
+    /// Music volume percentage (`0`, `50`, `80`, or `100`).
     pub music_volume: u8,
     pub sound_effects: bool,
+    /// Dominant theme RGB (`0x00RRGGBB`) extracted from the selected image for the projector's ambient glow!
+    pub theme_rgb: u32,
 }
 
 impl Default for ProjectorConfig {
@@ -369,6 +371,7 @@ impl Default for ProjectorConfig {
             music_key: DEFAULT_MUSIC.to_owned(),
             music_volume: 80,
             sound_effects: true,
+            theme_rgb: 0xB8_8CFF,
         }
     }
 }
@@ -447,8 +450,11 @@ pub fn projector_key(dimension: &str, pos: [i32; 3]) -> String {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectorStore {
     pub entries: BTreeMap<String, ProjectorConfig>,
+    /// Projector bound to the player's Starlight Show Wand (`(dimension, pos)`).
+    pub bound_projector: Option<(String, [i32; 3])>,
 }
 
 impl ProjectorStore {
@@ -486,19 +492,30 @@ impl ProjectorStore {
         self.save(config_dir);
     }
 
-    pub fn positions_in(&self, dimension: &str) -> Vec<[i32; 3]> {
+    pub fn set_bound(&mut self, dimension: &str, pos: [i32; 3], config_dir: &Path) {
+        self.bound_projector = Some((dimension.to_owned(), pos));
+        self.save(config_dir);
+    }
+
+    pub fn projectors_with_theme_in(&self, dimension: &str) -> Vec<([i32; 3], u32)> {
         let prefix = format!("{dimension}@");
         let mut out = Vec::new();
-        for key in self.entries.keys() {
+        for (key, cfg) in &self.entries {
             let Some(rest) = key.strip_prefix(&prefix) else {
                 continue;
             };
             let parts: Vec<i32> = rest.split(',').filter_map(|s| s.parse().ok()).collect();
             if parts.len() == 3 {
-                out.push([parts[0], parts[1], parts[2]]);
+                out.push(([parts[0], parts[1], parts[2]], cfg.theme_rgb));
             }
         }
         out
+    }
+
+    pub fn first_in(&self, dimension: &str) -> Option<[i32; 3]> {
+        self.projectors_with_theme_in(dimension)
+            .first()
+            .map(|(p, _)| *p)
     }
 }
 
