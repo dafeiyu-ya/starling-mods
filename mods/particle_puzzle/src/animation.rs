@@ -268,135 +268,177 @@ impl ActiveShow {
         });
 
         let is_firework = cfg.launch_style == LaunchStyle::Firework;
-        let launch_len = if is_firework { 0.85_f32 } else { 0.62_f32 };
+        let launch_len = if is_firework { 0.86_f32 } else { 0.62_f32 };
         let coalesce_len = if is_firework {
-            (total_dur * 0.14).clamp(1.95, 2.75)
+            (total_dur * 0.14).clamp(2.05, 2.85)
         } else {
             (total_dur * 0.13).clamp(1.65, 2.45)
         };
-        let hover_beat = 0.24_f32;
-        let fly_len = (total_dur * 0.10).clamp(0.90, 1.45);
-        let stagger_span = (total_dur - launch_len - coalesce_len - hover_beat - fly_len).max(2.6);
+        let hover_beat = 0.26_f32;
+        let fly_len = (total_dur * 0.10).clamp(0.92, 1.45);
+        let stagger_span = (total_dur - launch_len - coalesce_len - hover_beat - fly_len).max(3.2);
 
         let firework_palette = [
             0xFF_E278, 0xFF_96C8, 0x7A_ECFF, 0xA8_FF9E, 0xFF_B464, 0xC8_A2FF,
         ];
 
+        // Partition the ordered pieces into dynamic random salvos of 1–3 simultaneous fireworks!
+        // Weighted nicely toward 2–3 bursts mixed with occasional 1-shot dramatic beats.
+        let mut salvos: Vec<Vec<usize>> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < n {
+            let rem = n - cursor;
+            let want = match (next_u32(&mut rng) % 10) as usize {
+                0..=2 => 1,
+                3..=6 => 2,
+                _ => 3,
+            };
+            let take = want.min(rem);
+            salvos.push(order[cursor..cursor + take].to_vec());
+            cursor += take;
+        }
+        let salvo_count = salvos.len().max(1);
+
         let mut tracks = Vec::with_capacity(n);
         let mut max_end = 0.0_f32;
-        for (rank, &piece_idx) in order.iter().enumerate() {
-            let p = &puzzle.pieces[piece_idx];
-            let target_right = (f32::from(p.col) + 0.5 - f32::from(puzzle.cols) * 0.5) * cell_w;
-            let target_up = (f32::from(puzzle.rows) * 0.5 - (f32::from(p.row) + 0.5)) * cell_h;
-
-            let frac = if n > 1 {
-                rank as f32 / (n - 1) as f32
+        for (s_idx, salvo) in salvos.iter().enumerate() {
+            let salvo_frac = if salvo_count > 1 {
+                s_idx as f32 / (salvo_count - 1) as f32
             } else {
                 0.0
             };
-            let t_launch_start = 0.15 + frac * stagger_span;
-            let t_burst = t_launch_start + launch_len;
-            let t_coalesce_end = t_burst + coalesce_len;
-            let t_fly_start = t_coalesce_end + hover_beat;
-            let t_fly_end = t_fly_start + fly_len;
-            max_end = max_end.max(t_fly_end);
+            let salvo_base_t = 0.18 + salvo_frac * stagger_span;
+            let salvo_len = salvo.len();
+            let base_azim = next_f32(&mut rng) * std::f32::consts::TAU;
+            let palette_offset = (next_u32(&mut rng) as usize) % firework_palette.len();
 
-            let spread_r = target_right * 1.28 + (next_f32(&mut rng) - 0.5) * cell_w * 1.1;
-            let spread_u = target_up * 1.18 + (next_f32(&mut rng) - 0.35) * cell_h * 1.1 + 1.0;
-            let spread_f = -1.8 - next_f32(&mut rng) * 3.8;
-            let stage_pos = [
-                canvas_center[0]
-                    + f64::from(
-                        right_axis[0] * spread_r
-                            + up_axis[0] * spread_u
-                            + forward_axis[0] * spread_f,
-                    ),
-                canvas_center[1]
-                    + f64::from(
-                        right_axis[1] * spread_r
-                            + up_axis[1] * spread_u
-                            + forward_axis[1] * spread_f,
-                    ),
-                canvas_center[2]
-                    + f64::from(
-                        right_axis[2] * spread_r
-                            + up_axis[2] * spread_u
-                            + forward_axis[2] * spread_f,
-                    ),
-            ];
-            let stage_rot = [
-                (next_f32(&mut rng) - 0.5) * 0.32,
-                (next_f32(&mut rng) - 0.5) * 0.54,
-                (next_f32(&mut rng) - 0.5) * 0.34,
-            ];
+            for (k, &piece_idx) in salvo.iter().enumerate() {
+                let p = &puzzle.pieces[piece_idx];
+                let target_right = (f32::from(p.col) + 0.5 - f32::from(puzzle.cols) * 0.5) * cell_w;
+                let target_up = (f32::from(puzzle.rows) * 0.5 - (f32::from(p.row) + 0.5)) * cell_h;
 
-            // Nearby random ground launch spot for Firework mode!
-            let launch_origin = if is_firework {
-                let ang = next_f32(&mut rng) * std::f32::consts::TAU;
-                let dist = 4.0 + next_f32(&mut rng) * 10.0;
-                [
-                    origin[0] + f64::from(ang.cos() * dist),
-                    origin[1] + 0.25,
-                    origin[2] + f64::from(ang.sin() * dist),
-                ]
-            } else {
-                origin
-            };
-            let burst_pos = [
-                stage_pos[0] + f64::from((next_f32(&mut rng) - 0.5) * 1.6),
-                stage_pos[1] + f64::from(0.8 + next_f32(&mut rng) * 1.6),
-                stage_pos[2] + f64::from((next_f32(&mut rng) - 0.5) * 1.6),
-            ];
-            let firework_tint =
-                firework_palette[(next_u32(&mut rng) as usize) % firework_palette.len()];
+                // Tiny organic 0.10–0.18s micro-stagger inside a 2–3 firework salvo so rockets
+                // fire in an exciting rhythmic volley (whoosh-whoosh-whoosh -> BOOM-BOOM-BOOM!).
+                let micro_delay = (k as f32) * (0.10 + next_f32(&mut rng) * 0.08);
+                let t_launch_start = salvo_base_t + micro_delay;
+                let t_burst = t_launch_start + launch_len + (next_f32(&mut rng) - 0.5) * 0.10;
+                let t_coalesce_end = t_burst + coalesce_len;
+                let t_fly_start = t_coalesce_end + hover_beat;
+                let t_fly_end = t_fly_start + fly_len;
+                max_end = max_end.max(t_fly_end);
 
-            let arc_side = (next_f32(&mut rng) - 0.5) * 2.8;
-            let arc_up = 1.6 + next_f32(&mut rng) * 2.8;
-            let launch_arc = [right_axis[0] * arc_side, arc_up, right_axis[2] * arc_side];
-
-            // Generate spherical firework burst velocity vectors (Firework mode) or spiral seeds (Beam mode)
-            let burst_r = (cell_w * 0.85).clamp(2.4, 5.4);
-            let mut particle_seeds = Vec::with_capacity(p.samples.len());
-            for _ in 0..p.samples.len() {
-                if is_firework {
-                    // Uniform spherical shell + inner blossom for realistic firework detonation!
-                    let z = next_f32(&mut rng) * 2.0 - 1.0;
-                    let phi = next_f32(&mut rng) * std::f32::consts::TAU;
-                    let r_xy = (1.0 - z * z).max(0.0).sqrt();
-                    let radius = burst_r * (0.45 + next_f32(&mut rng) * 0.65);
-                    particle_seeds.push([
-                        r_xy * phi.cos() * radius,
-                        z * radius,
-                        r_xy * phi.sin() * radius,
-                    ]);
+                // Spread simultaneous pieces in the same salvo cleanly across distinct sky zones
+                // so 2–3 glowing firework blossoms & forming jigsaw pieces shine side-by-side!
+                let lane_offset = if salvo_len == 1 {
+                    (next_f32(&mut rng) - 0.5) * cell_w * 1.1
                 } else {
-                    let ang = next_f32(&mut rng) * std::f32::consts::TAU;
-                    let rad = 0.9 + next_f32(&mut rng) * (total_w * 0.20).clamp(1.8, 4.6);
-                    let dy = (next_f32(&mut rng) - 0.5) * 2.4;
-                    particle_seeds.push([ang.cos() * rad, dy, ang.sin() * rad]);
-                }
-            }
+                    let lane = k as f32 - (salvo_len as f32 - 1.0) * 0.5;
+                    lane * (total_w * 0.34).max(cell_w * 1.45)
+                        + (next_f32(&mut rng) - 0.5) * cell_w * 0.55
+                };
+                let lane_up = if salvo_len == 3 && k == 1 {
+                    cell_h * 0.75 + next_f32(&mut rng) * 1.6
+                } else {
+                    (next_f32(&mut rng) - 0.35) * cell_h * 1.2 + 0.9
+                };
+                let spread_r = target_right * 1.15 + lane_offset;
+                let spread_u = target_up * 1.12 + lane_up;
+                let spread_f = -2.0 - next_f32(&mut rng) * 4.2 - (k as f32) * 0.9;
+                let stage_pos = [
+                    canvas_center[0]
+                        + f64::from(
+                            right_axis[0] * spread_r
+                                + up_axis[0] * spread_u
+                                + forward_axis[0] * spread_f,
+                        ),
+                    canvas_center[1]
+                        + f64::from(
+                            right_axis[1] * spread_r
+                                + up_axis[1] * spread_u
+                                + forward_axis[1] * spread_f,
+                        ),
+                    canvas_center[2]
+                        + f64::from(
+                            right_axis[2] * spread_r
+                                + up_axis[2] * spread_u
+                                + forward_axis[2] * spread_f,
+                        ),
+                ];
+                let stage_rot = [
+                    (next_f32(&mut rng) - 0.5) * 0.34,
+                    (next_f32(&mut rng) - 0.5) * 0.56,
+                    (next_f32(&mut rng) - 0.5) * 0.36,
+                ];
 
-            tracks.push(PieceTrack {
-                piece_idx,
-                target_right,
-                target_up,
-                stage_pos,
-                stage_rot,
-                launch_origin,
-                burst_pos,
-                firework_tint,
-                t_launch_start,
-                t_burst,
-                t_coalesce_end,
-                t_fly_start,
-                t_fly_end,
-                launch_cued: false,
-                burst_cued: false,
-                snapped: false,
-                launch_arc,
-                particle_seeds,
-            });
+                // Distinct ground launch sectors around the player/projector for each rocket in the salvo!
+                let launch_origin = if is_firework {
+                    let sector = base_azim
+                        + (k as f32) * (std::f32::consts::TAU / salvo_len as f32)
+                        + (next_f32(&mut rng) - 0.5) * 0.75;
+                    let dist = 4.5 + next_f32(&mut rng) * 10.5;
+                    [
+                        origin[0] + f64::from(sector.cos() * dist),
+                        origin[1] + 0.25,
+                        origin[2] + f64::from(sector.sin() * dist),
+                    ]
+                } else {
+                    origin
+                };
+                let burst_pos = [
+                    stage_pos[0] + f64::from((next_f32(&mut rng) - 0.5) * 1.5),
+                    stage_pos[1] + f64::from(0.8 + next_f32(&mut rng) * 1.5),
+                    stage_pos[2] + f64::from((next_f32(&mut rng) - 0.5) * 1.5),
+                ];
+                // Give each firework in the same salvo a distinct vibrant shell color!
+                let firework_tint =
+                    firework_palette[(palette_offset + k * 2) % firework_palette.len()];
+
+                let arc_side = (next_f32(&mut rng) - 0.5) * 3.0;
+                let arc_up = 1.6 + next_f32(&mut rng) * 2.8;
+                let launch_arc = [right_axis[0] * arc_side, arc_up, right_axis[2] * arc_side];
+
+                let burst_r = (cell_w * 0.85).clamp(2.4, 5.4);
+                let mut particle_seeds = Vec::with_capacity(p.samples.len());
+                for _ in 0..p.samples.len() {
+                    if is_firework {
+                        let z = next_f32(&mut rng) * 2.0 - 1.0;
+                        let phi = next_f32(&mut rng) * std::f32::consts::TAU;
+                        let r_xy = (1.0 - z * z).max(0.0).sqrt();
+                        let radius = burst_r * (0.45 + next_f32(&mut rng) * 0.65);
+                        particle_seeds.push([
+                            r_xy * phi.cos() * radius,
+                            z * radius,
+                            r_xy * phi.sin() * radius,
+                        ]);
+                    } else {
+                        let ang = next_f32(&mut rng) * std::f32::consts::TAU;
+                        let rad = 0.9 + next_f32(&mut rng) * (total_w * 0.20).clamp(1.8, 4.6);
+                        let dy = (next_f32(&mut rng) - 0.5) * 2.4;
+                        particle_seeds.push([ang.cos() * rad, dy, ang.sin() * rad]);
+                    }
+                }
+
+                tracks.push(PieceTrack {
+                    piece_idx,
+                    target_right,
+                    target_up,
+                    stage_pos,
+                    stage_rot,
+                    launch_origin,
+                    burst_pos,
+                    firework_tint,
+                    t_launch_start,
+                    t_burst,
+                    t_coalesce_end,
+                    t_fly_start,
+                    t_fly_end,
+                    launch_cued: false,
+                    burst_cued: false,
+                    snapped: false,
+                    launch_arc,
+                    particle_seeds,
+                });
+            }
         }
 
         let mut show = Self {

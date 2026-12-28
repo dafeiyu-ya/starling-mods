@@ -1,6 +1,6 @@
 [package]
 name = "mod-particle-puzzle"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "PolyForm-Shield-1.0.0"
 description = "Particle Puzzle Projector v0.3: shader-pack HDR/Bloom adaptation, two-stage cluster assembly, LRC sky subtitles, slideshow mode, custom music/volume and multiplayer sync."

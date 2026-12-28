@@ -9,7 +9,7 @@
 use crate::config::{ImageEntry, MusicEntry, PlayMode, ProjectorConfig};
 use crate::renderer::PREVIEW_TEX_ID;
 use crate::{MOD_ID, SHARED};
-use mod_api::client::widgets::{Button, TextField};
+use mod_api::client::widgets::Button;
 use mod_api::{
     ClientHost, GuiBlitRegion, Identifier, ScreenInitPostEvent, ScreenRenderBackgroundEvent, Text,
     TextAlign, TextLayoutSpec,
@@ -263,36 +263,104 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
 
-    // ---- Row 3: Direct Custom Sky Subtitle Input Box (Android IME!) + Glow Color Picker ----
+    // ---- Row 3: Android-Friendly Sky Subtitle (Clipboard 1-Tap Paste + Clear + Glow Color) ----
+    // Note: Starling Android's TextMirror currently handles Chinese IME on vanilla Chat/Sign fields
+    // while mod TextFields fall back to NativeActivity (which drops CJK IME commits). Using 1-tap
+    // clipboard paste (`host.clipboard_text()`) + `/puzzle text <文字>` works 100% with every Chinese IME!
     let y3 = y2 + row_gap;
-    let color_btn_w = 98.0;
-    let input_w = (lay.w - color_btn_w - 6.0).max(150.0);
+    let paste_w = 54.0;
+    let clear_w = 42.0;
+    let color_btn_w = 90.0;
+    let sub_disp_w = (lay.w - paste_w - clear_w - color_btn_w - 12.0).max(110.0);
 
-    event.widgets.add_text_field(
-        TextField::new([lay.x0, y3, input_w, row_h], 160)
-            .value(cfg.custom_text.clone())
-            .hint(Text::literal("输入夜空字幕（多句用 | 分隔，留空读歌词）"))
-            .on_change(move |val, host| {
-                if let Ok(mut guard) = SHARED.lock() {
-                    let sh = &mut *guard;
-                    sh.editing.config.custom_text = val.to_owned();
-                    sh.editing.config.subtitles = true;
-                    sh.save_editing(host.config_dir());
-                    let img = sh.editing.config.image_name.clone();
-                    let mus = sh.editing.config.music_key.clone();
-                    if let Some(show) = &mut sh.active_show {
-                        show.subtitle_track = crate::subtitles::SubtitleTrack::load(
-                            host.config_dir(),
-                            val,
-                            &img,
-                            &mus,
-                        );
-                    }
-                }
-            }),
-    );
+    let sub_preview = if cfg.custom_text.trim().is_empty() {
+        "字幕：无（粘贴或/puzzle text）".to_owned()
+    } else {
+        let trimmed = cfg.custom_text.trim();
+        let short: String = trimmed.chars().take(12).collect();
+        if trimmed.chars().count() > 12 {
+            format!("字幕：{short}…")
+        } else {
+            format!("字幕：{short}")
+        }
+    };
+
     event.widgets.add_button(Button::new(
-        [lay.x0 + input_w + 6.0, y3, color_btn_w, row_h],
+        [lay.x0, y3, sub_disp_w, row_h],
+        Text::literal(sub_preview),
+        move |_, _| {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.editing.status_line =
+                    "复制任意中文点「粘贴」，或在聊天栏输 /puzzle text 文字（多句用 | 分隔）"
+                        .to_owned();
+            }
+            request_refresh();
+        },
+    ));
+    event.widgets.add_button(Button::new(
+        [lay.x0 + sub_disp_w + 4.0, y3, paste_w, row_h],
+        Text::literal("📋 粘贴"),
+        move |_, host| {
+            let pasted = host.clipboard_text().unwrap_or_default();
+            let clean = pasted
+                .replace('\r', "")
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if clean.is_empty() {
+                if let Ok(mut sh) = SHARED.lock() {
+                    sh.editing.status_line =
+                        "剪贴板为空：先在手机复制想显示的文字，再回来点「粘贴」".to_owned();
+                }
+            } else if let Ok(mut guard) = SHARED.lock() {
+                let sh = &mut *guard;
+                sh.editing.config.custom_text = clean.clone();
+                sh.editing.config.subtitles = true;
+                sh.save_editing(host.config_dir());
+                let img = sh.editing.config.image_name.clone();
+                let mus = sh.editing.config.music_key.clone();
+                if let Some(show) = &mut sh.active_show {
+                    show.subtitle_track = crate::subtitles::SubtitleTrack::load(
+                        host.config_dir(),
+                        &clean,
+                        &img,
+                        &mus,
+                    );
+                }
+                let preview: String = clean.chars().take(18).collect();
+                sh.editing.status_line = format!("已粘贴夜空字幕：{preview}");
+            }
+            request_refresh();
+        },
+    ));
+    event.widgets.add_button(Button::new(
+        [lay.x0 + sub_disp_w + paste_w + 8.0, y3, clear_w, row_h],
+        Text::literal("清空"),
+        move |_, host| {
+            if let Ok(mut guard) = SHARED.lock() {
+                let sh = &mut *guard;
+                sh.editing.config.custom_text.clear();
+                sh.save_editing(host.config_dir());
+                let img = sh.editing.config.image_name.clone();
+                let mus = sh.editing.config.music_key.clone();
+                if let Some(show) = &mut sh.active_show {
+                    show.subtitle_track =
+                        crate::subtitles::SubtitleTrack::load(host.config_dir(), "", &img, &mus);
+                }
+                sh.editing.status_line = "已清空自定义字幕（有同名歌词文件时自动读取）".to_owned();
+            }
+            request_refresh();
+        },
+    ));
+    event.widgets.add_button(Button::new(
+        [
+            lay.x0 + sub_disp_w + paste_w + clear_w + 12.0,
+            y3,
+            color_btn_w,
+            row_h,
+        ],
         Text::literal(format!("字色：{}", cfg.subtitle_style.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {

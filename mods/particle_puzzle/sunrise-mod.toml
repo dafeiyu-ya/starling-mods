@@ -1,7 +1,7 @@
 id = "particle_puzzle"
 name = "粒子拼图投影仪 (Particle Puzzle)"
-version = "0.5.0"
-description = "3D 粒子拼图投影仪：界面直输自定义夜空字幕与4款发光字色、柔光微圆角星尘画框与悬浮微呼吸、分层烟花光波汇聚拼图、烟花谢幕/星尘消散、光影防过曝与联机同步。"
+version = "0.5.1"
+description = "3D 粒子拼图投影仪：随机 1~3 发烟花齐射同时汇聚多块拼图、剪贴板一键粘贴/聊天指令自定义夜空字幕与 4 款发光字色、柔光微圆角星尘画框、烟花谢幕、光影防过曝与联机同步。"
 authors = ["dafeiyu-ya"]
 license = "PolyForm Shield 1.0.0"
 side = "both"
