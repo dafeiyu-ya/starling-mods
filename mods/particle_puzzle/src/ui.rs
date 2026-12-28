@@ -61,10 +61,11 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     let snap = SHARED.lock().map(|s| s.editing.clone()).unwrap_or_default();
     let cfg = snap.config.clone();
 
-    // Shared handle to refresh image label button from prev/next/reload buttons is not needed:
-    // tapping prev/next updates `SHARED.editing` and re-opens the screen to refresh all labels cleanly.
-    let reopen = |host: &mut dyn ClientHost| {
-        host.mod_screen_open(MOD_ID);
+    // Defer screen rebuild to `render_frame_pre` so a button callback never destroys itself mid-press.
+    let reopen = |_host: &mut dyn ClientHost| {
+        if let Ok(mut sh) = SHARED.lock() {
+            sh.pending_reopen = true;
+        }
     };
 
     // Row 1: Image selector [◀] [Image Name] [▶] [刷新]
@@ -332,15 +333,20 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         [x0, y6, trigger_w, row_h],
         Text::literal("▶ 触发拼图演出"),
         move |_state, host| {
-            let result = if let Ok(mut sh) = SHARED.lock() {
+            let params = if let Ok(mut sh) = SHARED.lock() {
                 let dir = host.config_dir().to_path_buf();
                 sh.save_editing(&dir);
-                let dim = sh.editing.dimension.clone();
-                let pos = sh.editing.pos;
-                let cfg = sh.editing.config.clone();
-                sh.trigger_show(host, &dim, pos, &cfg)
+                Some((
+                    sh.editing.dimension.clone(),
+                    sh.editing.pos,
+                    sh.editing.config.clone(),
+                ))
             } else {
-                Err("内部状态锁定失败".to_owned())
+                None
+            };
+            let result = match params {
+                Some((dim, pos, cfg)) => crate::trigger_show_unlocked(host, &dim, pos, &cfg),
+                None => Err("内部状态锁定失败".to_owned()),
             };
             match result {
                 Ok(msg) => {

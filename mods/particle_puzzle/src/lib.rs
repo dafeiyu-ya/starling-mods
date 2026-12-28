@@ -56,6 +56,8 @@ pub(crate) struct SharedState {
     redstone_powered: HashMap<String, bool>,
     /// Queue of redstone triggers fired on the server thread, drained on the client frame.
     pending_triggers: VecDeque<RedstoneTrigger>,
+    /// Deferred screen reopen requested from a button callback (flushed safely on `render_frame_pre`).
+    pub pending_reopen: bool,
     texture_revision: u64,
 }
 
@@ -72,6 +74,7 @@ impl Default for SharedState {
             last_dimension: "minecraft:overworld".to_owned(),
             redstone_powered: HashMap::new(),
             pending_triggers: VecDeque::new(),
+            pending_reopen: false,
             texture_revision: 0,
         }
     }
@@ -93,12 +96,13 @@ impl SharedState {
         self.store.set(&dim, pos, cfg, config_dir);
     }
 
-    pub fn open_editor_for(&mut self, host: &mut dyn ClientHost, dimension: &str, pos: [i32; 3]) {
-        let dir = host.config_dir().to_path_buf();
-        self.ensure_store_loaded(&dir);
+    /// Populate `editing` state under lock; caller MUST release `SHARED` before calling
+    /// `host.mod_screen_open(MOD_ID)` so `screen_init_post` never deadlocks on `SHARED`.
+    pub fn prepare_editor_for(&mut self, config_dir: &Path, dimension: &str, pos: [i32; 3]) {
+        self.ensure_store_loaded(config_dir);
         let cfg = self.store.get(dimension, pos);
-        let images = config::scan_images(&dir);
-        let folder_hint = config::primary_puzzle_dir_hint(&dir);
+        let images = config::scan_images(config_dir);
+        let folder_hint = config::primary_puzzle_dir_hint(config_dir);
         self.editing = ui::EditingSession {
             dimension: dimension.to_owned(),
             pos,
@@ -107,50 +111,78 @@ impl SharedState {
             folder_hint,
             status_line: String::new(),
         };
-        host.mod_screen_open(MOD_ID);
     }
 
-    pub fn trigger_show(
+    /// Build a baked `ActiveShow` without holding any `ClientHost` reference; caller uploads the
+    /// dynamic texture on `ClientHost` outside `SHARED`.
+    pub fn prepare_show(
         &mut self,
-        host: &mut dyn ClientHost,
+        config_dir: &Path,
         dimension: &str,
         pos: [i32; 3],
         cfg: &ProjectorConfig,
-    ) -> Result<String, String> {
-        let dir = host.config_dir().to_path_buf();
-        self.ensure_store_loaded(&dir);
-        let resolved = config::resolve_image_path(&dir, &cfg.image_name);
+    ) -> Result<(String, u64, u32, u32, Vec<u8>), String> {
+        self.ensure_store_loaded(config_dir);
+        let resolved = config::resolve_image_path(config_dir, &cfg.image_name);
         if !cfg.image_name.is_empty() && resolved.is_none() {
             return Err(format!(
                 "找不到图片 {}，请确认它放在 {} 目录中",
                 cfg.image_name,
-                config::primary_puzzle_dir_hint(&dir)
+                config::primary_puzzle_dir_hint(config_dir)
             ));
         }
         let (src_w, src_h, src_rgba) = jigsaw::load_source_rgba(resolved.as_deref())?;
         let baked =
             jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cfg.cols, cfg.rows, cfg.glow_border);
+        let atlas_w = baked.atlas_w;
+        let atlas_h = baked.atlas_h;
+        let atlas_rgba = baked.atlas_rgba.clone();
         self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
+        let rev = self.texture_revision;
         let show = ActiveShow::start(
             dimension.to_owned(),
             pos,
             cfg,
             self.last_camera_yaw,
             baked,
-            self.texture_revision,
+            rev,
         );
-        self.render.ensure_atlas_uploaded(host, &show);
         self.active_show = Some(show);
         let title = if cfg.image_name.is_empty() {
             "内置示例：星空皇冠狐"
         } else {
             cfg.image_name.as_str()
         };
-        Ok(format!(
-            "§e[粒子拼图]§r 已触发「{title}」（{}×{} 块，仰望夜空欣赏演出！）",
-            cfg.cols, cfg.rows
+        Ok((
+            format!(
+                "§e[粒子拼图]§r 已触发「{title}」（{}×{} 块，仰望夜空欣赏演出！）",
+                cfg.cols, cfg.rows
+            ),
+            rev,
+            atlas_w,
+            atlas_h,
+            atlas_rgba,
         ))
     }
+}
+
+/// Start a puzzle show cleanly without ever holding `SHARED` across any `ClientHost` call.
+pub(crate) fn trigger_show_unlocked(
+    host: &mut dyn ClientHost,
+    dimension: &str,
+    pos: [i32; 3],
+    cfg: &ProjectorConfig,
+) -> Result<String, String> {
+    let dir = host.config_dir().to_path_buf();
+    let (msg, rev, w, h, rgba) = {
+        let mut sh = SHARED.lock().map_err(|_| "内部状态锁定失败".to_owned())?;
+        sh.prepare_show(&dir, dimension, pos, cfg)?
+    };
+    let uploaded = renderer::upload_atlas_unlocked(host, w, h, &rgba);
+    if uploaded && let Ok(mut sh) = SHARED.lock() {
+        sh.render.mark_uploaded(rev, w, h);
+    }
+    Ok(msg)
 }
 
 pub(crate) static SHARED: LazyLock<Mutex<SharedState>> =
@@ -168,11 +200,16 @@ impl BlockPart for ProjectorBlockPart {
         // Right-clicking the projector block (without sneaking to attach a button/lever)
         // opens the projector's configuration screen on the client.
         if let HostSide::Client(client) = host {
+            let dir = client.config_dir().to_path_buf();
             let dim = event.click.dimension.key().id().to_owned();
             let pos = event.click.pos;
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.open_editor_for(client, &dim, pos);
+            {
+                if let Ok(mut sh) = SHARED.lock() {
+                    sh.prepare_editor_for(&dir, &dim, pos);
+                }
             }
+            // Release SHARED before opening the screen so `screen_init_post` never deadlocks!
+            client.mod_screen_open(MOD_ID);
             return Some(InteractionResult::Success);
         }
         Some(InteractionResult::Success)
@@ -274,16 +311,31 @@ impl Hooks for ParticlePuzzleMod {
     }
 
     fn render_frame_pre(&self, host: &mut dyn ClientHost, event: &mut RenderFramePreEvent) {
-        let Ok(mut sh) = SHARED.lock() else {
-            return;
-        };
         let dir = host.config_dir().to_path_buf();
-        sh.ensure_store_loaded(&dir);
 
-        // Drain any redstone rising-edge trigger queued from the server thread.
-        while let Some(trig) = sh.pending_triggers.pop_front() {
-            let cfg = sh.store.get(&trig.dimension, trig.pos);
-            match sh.trigger_show(host, &trig.dimension, trig.pos, &cfg) {
+        // 1. Flush any deferred settings UI rebuild safely outside button callbacks and locks.
+        let reopen = SHARED
+            .lock()
+            .map(|mut sh| std::mem::take(&mut sh.pending_reopen))
+            .unwrap_or(false);
+        if reopen && host.mod_screen() == Some(MOD_ID) {
+            host.mod_screen_open(MOD_ID);
+        }
+
+        // 2. Drain redstone triggers queued from the server thread, then trigger outside SHARED.
+        let triggers: Vec<(String, [i32; 3], ProjectorConfig)> = if let Ok(mut sh) = SHARED.lock() {
+            sh.ensure_store_loaded(&dir);
+            let mut batch = Vec::new();
+            while let Some(trig) = sh.pending_triggers.pop_front() {
+                let cfg = sh.store.get(&trig.dimension, trig.pos);
+                batch.push((trig.dimension, trig.pos, cfg));
+            }
+            batch
+        } else {
+            Vec::new()
+        };
+        for (dim, pos, cfg) in triggers {
+            match trigger_show_unlocked(host, &dim, pos, &cfg) {
                 Ok(msg) => {
                     let _ = host.chat_line(Text::literal(msg));
                 }
@@ -293,26 +345,41 @@ impl Hooks for ParticlePuzzleMod {
             }
         }
 
-        // Advance active sky puzzle show & make sure its dynamic texture is uploaded.
-        if let Some(show) = &mut sh.active_show {
-            let alive = show.tick(event.elapsed.as_secs_f32());
-            if !alive {
-                sh.active_show = None;
+        // 3. Advance active sky puzzle show & check if pipeline/atlas needs re-upload after reload.
+        let (need_pipeline, pending_upload) = if let Ok(mut sh) = SHARED.lock() {
+            if let Some(show) = &mut sh.active_show {
+                let alive = show.tick(event.elapsed.as_secs_f32());
+                if !alive {
+                    sh.active_show = None;
+                }
+            }
+            let need_pipe = sh.active_show.is_some() && sh.render.pipeline.is_none();
+            let upload = sh.active_show.as_ref().and_then(|show| {
+                sh.render.needs_upload(show.texture_revision).then(|| {
+                    (
+                        show.texture_revision,
+                        show.puzzle.atlas_w,
+                        show.puzzle.atlas_h,
+                        show.puzzle.atlas_rgba.clone(),
+                    )
+                })
+            });
+            (need_pipe, upload)
+        } else {
+            (false, None)
+        };
+
+        if need_pipeline {
+            let pipe = renderer::resolve_pipeline(host.render_assets());
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.render.pipeline = pipe;
             }
         }
-        if let Some(show) = sh.active_show.as_ref() {
-            // Re-upload if a resource reload bumped revision while playing.
-            let rev = show.texture_revision;
-            if sh.render.pipeline.is_none() {
-                sh.render.refresh_pipeline(host.render_assets());
-            }
-            // Temporarily detach `active_show` to satisfy disjoint borrows cleanly.
-            if let Some(taken) = sh.active_show.take() {
-                if taken.texture_revision == rev {
-                    sh.render.ensure_atlas_uploaded(host, &taken);
-                }
-                sh.active_show = Some(taken);
-            }
+        if let Some((rev, w, h, rgba)) = pending_upload
+            && renderer::upload_atlas_unlocked(host, w, h, &rgba)
+            && let Ok(mut sh) = SHARED.lock()
+        {
+            sh.render.mark_uploaded(rev, w, h);
         }
     }
 
@@ -359,7 +426,7 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
         }
         "play" => {
             let image_name = words.get(1).copied().unwrap_or("").to_owned();
-            if let Ok(mut sh) = SHARED.lock() {
+            let target = SHARED.lock().ok().map(|mut sh| {
                 sh.ensure_store_loaded(&dir);
                 let dim = sh.last_dimension.clone();
                 let pos = [
@@ -367,11 +434,14 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
                     sh.last_camera_pos[1].floor() as i32,
                     sh.last_camera_pos[2].floor() as i32,
                 ];
+                (dim, pos)
+            });
+            if let Some((dim, pos)) = target {
                 let cfg = ProjectorConfig {
                     image_name,
                     ..Default::default()
                 };
-                match sh.trigger_show(host, &dim, pos, &cfg) {
+                match trigger_show_unlocked(host, &dim, pos, &cfg) {
                     Ok(msg) => msg,
                     Err(err) => format!("§c[粒子拼图] {err}"),
                 }
@@ -395,14 +465,20 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             "§e[粒子拼图]§r 已停止当前演出。".to_owned()
         }
         "open" => {
-            if let Ok(mut sh) = SHARED.lock() {
+            let ok = if let Ok(mut sh) = SHARED.lock() {
                 let dim = sh.last_dimension.clone();
                 let pos = [
                     sh.last_camera_pos[0].floor() as i32,
                     sh.last_camera_pos[1].floor() as i32,
                     sh.last_camera_pos[2].floor() as i32,
                 ];
-                sh.open_editor_for(host, &dim, pos);
+                sh.prepare_editor_for(&dir, &dim, pos);
+                true
+            } else {
+                false
+            };
+            if ok {
+                host.mod_screen_open(MOD_ID);
                 return "§e[粒子拼图]§r 已打开投影仪设置界面。".to_owned();
             }
             "§c[粒子拼图] 无法打开设置界面".to_owned()

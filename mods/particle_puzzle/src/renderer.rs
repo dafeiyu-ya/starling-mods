@@ -51,46 +51,41 @@ pub struct RenderState {
     gather_scratch: Vec<([f64; 3], f32, u32)>,
 }
 
+pub fn resolve_pipeline(render_assets: &dyn mod_api::RenderAssets) -> Option<RenderPipelineRef> {
+    Identifier::parse(PIPELINE_ID)
+        .ok()
+        .and_then(|id| render_assets.render_pipeline(&id).ok())
+}
+
+/// Upload or update the dynamic RGBA jigsaw atlas outside any mod mutex lock.
+pub fn upload_atlas_unlocked(host: &mut dyn ClientHost, w: u32, h: u32, rgba: &[u8]) -> bool {
+    let Ok(id) = Identifier::parse(ATLAS_TEX_ID) else {
+        return false;
+    };
+    if host.update_dynamic_texture(&id, w, h, rgba).is_ok() {
+        return true;
+    }
+    match host.create_dynamic_texture(&id, w, h, 1, rgba) {
+        Ok(()) => true,
+        Err(err) => {
+            log::warn!("particle_puzzle: dynamic atlas upload failed: {err:?}");
+            false
+        }
+    }
+}
+
 impl RenderState {
     pub fn refresh_pipeline(&mut self, render_assets: &dyn mod_api::RenderAssets) {
-        self.pipeline = Identifier::parse(PIPELINE_ID)
-            .ok()
-            .and_then(|id| render_assets.render_pipeline(&id).ok());
+        self.pipeline = resolve_pipeline(render_assets);
     }
 
-    /// Upload or update the dynamic RGBA jigsaw atlas on the client thread whenever the active
-    /// show changes image or grid dimensions.
-    pub fn ensure_atlas_uploaded(&mut self, host: &mut dyn ClientHost, show: &ActiveShow) {
-        if self.uploaded_revision == show.texture_revision {
-            return;
-        }
-        let Ok(id) = Identifier::parse(ATLAS_TEX_ID) else {
-            return;
-        };
-        let (w, h) = (show.puzzle.atlas_w, show.puzzle.atlas_h);
-        let result = if self.uploaded_revision != 0 {
-            host.update_dynamic_texture(&id, w, h, &show.puzzle.atlas_rgba)
-        } else {
-            host.create_dynamic_texture(&id, w, h, 1, &show.puzzle.atlas_rgba)
-        };
-        match result {
-            Ok(()) => {
-                self.uploaded_revision = show.texture_revision;
-                self.uploaded_size = (w, h);
-            }
-            Err(err) => {
-                // Retry with fresh creation if update failed after a resource reload.
-                if host
-                    .create_dynamic_texture(&id, w, h, 1, &show.puzzle.atlas_rgba)
-                    .is_ok()
-                {
-                    self.uploaded_revision = show.texture_revision;
-                    self.uploaded_size = (w, h);
-                } else {
-                    log::warn!("particle_puzzle: dynamic atlas upload failed: {err:?}");
-                }
-            }
-        }
+    pub fn needs_upload(&self, revision: u64) -> bool {
+        revision != 0 && self.uploaded_revision != revision
+    }
+
+    pub fn mark_uploaded(&mut self, revision: u64, w: u32, h: u32) {
+        self.uploaded_revision = revision;
+        self.uploaded_size = (w, h);
     }
 
     /// Submit all glowing jigsaw pieces, converging particles, golden waterfalls, fireworks and
