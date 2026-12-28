@@ -21,16 +21,17 @@ use crate::subtitles::SubtitleTrack;
 
 const MAX_PARTICLES: usize = 4400;
 
-/// Pick a fresh, aspect-harmonious jigsaw grid `(cols, rows)` automatically for each show.
+/// Pick a fresh, aspect-harmonious jigsaw grid `(cols, rows)` with enough pieces (12–20)
+/// so staggered random assembly shows dramatic interlocking jigsaw gaps in the night sky!
 pub fn pick_random_grid(aspect: f32, seed: u64) -> (u8, u8) {
     let mut rng = seed ^ 0xA076_1D64_78BD_642F;
     let pick = (next_u32(&mut rng) as usize) % 3;
     if aspect >= 1.45 {
-        [(4, 3), (5, 3), (4, 2)][pick]
+        [(4, 3), (5, 3), (5, 4)][pick]
     } else if aspect <= 0.80 {
-        [(3, 4), (3, 5), (2, 4)][pick]
+        [(3, 4), (3, 5), (4, 5)][pick]
     } else {
-        [(3, 3), (4, 3), (4, 4)][pick]
+        [(4, 3), (4, 4), (5, 4)][pick]
     }
 }
 
@@ -238,34 +239,52 @@ impl ActiveShow {
         let n = puzzle.pieces.len().max(1);
         let total_dur = cfg.duration.assembly_seconds();
 
-        // Randomly pick 1 of 4 graceful, continuous assembly wave orders!
-        let pattern = (next_u32(&mut rng) as usize) % 4;
-        let cx_mid = (f32::from(puzzle.cols) - 1.0) * 0.5;
-        let cy_mid = (f32::from(puzzle.rows) - 1.0) * 0.5;
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| {
-            let pa = &puzzle.pieces[a];
-            let pb = &puzzle.pieces[b];
-            let score = |col: u8, row: u8| -> f32 {
-                let c = f32::from(col);
-                let r = f32::from(row);
-                let r_bot = f32::from(puzzle.rows.saturating_sub(1 + row));
-                match pattern {
-                    0 => r_bot * 1.15 + c * 0.42, // bottom-to-top diagonal wave
-                    1 => ((c - cx_mid).hypot(r - cy_mid)) + r_bot * 0.12, // center-out bloom
-                    2 => c * 1.1 + r_bot * 0.35,  // left-to-right sweeping curtain
-                    _ => {
-                        // gentle spiral inward
-                        let ang = (r - cy_mid).atan2(c - cx_mid);
-                        let dist = (c - cx_mid).hypot(r - cy_mid);
-                        dist * 1.2 + ang * 0.35
+        // True scattered / staggered random piece order (Fisher-Yates shuffle) so pieces appear
+        // across different corners & slots with dramatic starry interlocking holes in between —
+        // never a predictable row-by-row or column-by-column sweep!
+        let mut pool: Vec<usize> = (0..n).collect();
+        for i in (1..pool.len()).rev() {
+            let j = (next_u32(&mut rng) as usize) % (i + 1);
+            pool.swap(i, j);
+        }
+
+        // Partition into dynamic random salvos of 1–3 simultaneous fireworks, picking spaced-apart
+        // non-adjacent pieces within each salvo so 2–3 distant slots light up across the sky at once!
+        let mut salvos: Vec<Vec<usize>> = Vec::new();
+        while !pool.is_empty() {
+            let want = match (next_u32(&mut rng) % 10) as usize {
+                0..=2 => 1,
+                3..=6 => 2,
+                _ => 3,
+            };
+            let take = want.min(pool.len());
+            let mut group = Vec::with_capacity(take);
+            group.push(pool.remove(0));
+            while group.len() < take && !pool.is_empty() {
+                let mut best_idx = 0usize;
+                let mut best_min_d2 = -1i32;
+                let scan_limit = pool.len().min(6);
+                for (ci, &cand) in pool.iter().take(scan_limit).enumerate() {
+                    let pc = &puzzle.pieces[cand];
+                    let min_d2 = group
+                        .iter()
+                        .map(|&g| {
+                            let pg = &puzzle.pieces[g];
+                            let dc = i32::from(pc.col) - i32::from(pg.col);
+                            let dr = i32::from(pc.row) - i32::from(pg.row);
+                            dc * dc + dr * dr
+                        })
+                        .min()
+                        .unwrap_or(99);
+                    if min_d2 > best_min_d2 {
+                        best_min_d2 = min_d2;
+                        best_idx = ci;
                     }
                 }
-            };
-            score(pa.col, pa.row)
-                .partial_cmp(&score(pb.col, pb.row))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+                group.push(pool.remove(best_idx));
+            }
+            salvos.push(group);
+        }
 
         let is_firework = cfg.launch_style == LaunchStyle::Firework;
         let launch_len = if is_firework { 0.86_f32 } else { 0.62_f32 };
@@ -274,29 +293,13 @@ impl ActiveShow {
         } else {
             (total_dur * 0.13).clamp(1.65, 2.45)
         };
-        let hover_beat = 0.26_f32;
-        let fly_len = (total_dur * 0.10).clamp(0.92, 1.45);
-        let stagger_span = (total_dur - launch_len - coalesce_len - hover_beat - fly_len).max(3.2);
+        let hover_beat = 0.24_f32;
+        let fly_len = (total_dur * 0.08).clamp(0.70, 1.15);
+        let stagger_span = (total_dur - launch_len - coalesce_len - hover_beat - fly_len).max(3.6);
 
         let firework_palette = [
             0xFF_E278, 0xFF_96C8, 0x7A_ECFF, 0xA8_FF9E, 0xFF_B464, 0xC8_A2FF,
         ];
-
-        // Partition the ordered pieces into dynamic random salvos of 1–3 simultaneous fireworks!
-        // Weighted nicely toward 2–3 bursts mixed with occasional 1-shot dramatic beats.
-        let mut salvos: Vec<Vec<usize>> = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < n {
-            let rem = n - cursor;
-            let want = match (next_u32(&mut rng) % 10) as usize {
-                0..=2 => 1,
-                3..=6 => 2,
-                _ => 3,
-            };
-            let take = want.min(rem);
-            salvos.push(order[cursor..cursor + take].to_vec());
-            cursor += take;
-        }
         let salvo_count = salvos.len().max(1);
 
         let mut tracks = Vec::with_capacity(n);
@@ -317,8 +320,6 @@ impl ActiveShow {
                 let target_right = (f32::from(p.col) + 0.5 - f32::from(puzzle.cols) * 0.5) * cell_w;
                 let target_up = (f32::from(puzzle.rows) * 0.5 - (f32::from(p.row) + 0.5)) * cell_h;
 
-                // Tiny organic 0.10–0.18s micro-stagger inside a 2–3 firework salvo so rockets
-                // fire in an exciting rhythmic volley (whoosh-whoosh-whoosh -> BOOM-BOOM-BOOM!).
                 let micro_delay = (k as f32) * (0.10 + next_f32(&mut rng) * 0.08);
                 let t_launch_start = salvo_base_t + micro_delay;
                 let t_burst = t_launch_start + launch_len + (next_f32(&mut rng) - 0.5) * 0.10;
@@ -327,47 +328,36 @@ impl ActiveShow {
                 let t_fly_end = t_fly_start + fly_len;
                 max_end = max_end.max(t_fly_end);
 
-                // Spread simultaneous pieces in the same salvo cleanly across distinct sky zones
-                // so 2–3 glowing firework blossoms & forming jigsaw pieces shine side-by-side!
-                let lane_offset = if salvo_len == 1 {
-                    (next_f32(&mut rng) - 0.5) * cell_w * 1.1
-                } else {
-                    let lane = k as f32 - (salvo_len as f32 - 1.0) * 0.5;
-                    lane * (total_w * 0.34).max(cell_w * 1.45)
-                        + (next_f32(&mut rng) - 0.5) * cell_w * 0.55
-                };
-                let lane_up = if salvo_len == 3 && k == 1 {
-                    cell_h * 0.75 + next_f32(&mut rng) * 1.6
-                } else {
-                    (next_f32(&mut rng) - 0.35) * cell_h * 1.2 + 0.9
-                };
-                let spread_r = target_right * 1.15 + lane_offset;
-                let spread_u = target_up * 1.12 + lane_up;
-                let spread_f = -2.0 - next_f32(&mut rng) * 4.2 - (k as f32) * 0.9;
+                // Stage each piece right in front of its OWN staggered jigsaw slot (subtle 3D
+                // depth pop-out + gentle float tilt) so fireworks detonate at missing sky slots
+                // and build an iconic scattered interlocking jigsaw mosaic!
+                let jitter_r = (next_f32(&mut rng) - 0.5) * cell_w * 0.35;
+                let jitter_u = (next_f32(&mut rng) - 0.5) * cell_h * 0.35;
+                let depth_pop = -1.8 - next_f32(&mut rng) * 2.4;
                 let stage_pos = [
                     canvas_center[0]
                         + f64::from(
-                            right_axis[0] * spread_r
-                                + up_axis[0] * spread_u
-                                + forward_axis[0] * spread_f,
+                            right_axis[0] * (target_right + jitter_r)
+                                + up_axis[0] * (target_up + jitter_u)
+                                + forward_axis[0] * depth_pop,
                         ),
                     canvas_center[1]
                         + f64::from(
-                            right_axis[1] * spread_r
-                                + up_axis[1] * spread_u
-                                + forward_axis[1] * spread_f,
+                            right_axis[1] * (target_right + jitter_r)
+                                + up_axis[1] * (target_up + jitter_u)
+                                + forward_axis[1] * depth_pop,
                         ),
                     canvas_center[2]
                         + f64::from(
-                            right_axis[2] * spread_r
-                                + up_axis[2] * spread_u
-                                + forward_axis[2] * spread_f,
+                            right_axis[2] * (target_right + jitter_r)
+                                + up_axis[2] * (target_up + jitter_u)
+                                + forward_axis[2] * depth_pop,
                         ),
                 ];
                 let stage_rot = [
+                    (next_f32(&mut rng) - 0.5) * 0.22,
                     (next_f32(&mut rng) - 0.5) * 0.34,
-                    (next_f32(&mut rng) - 0.5) * 0.56,
-                    (next_f32(&mut rng) - 0.5) * 0.36,
+                    (next_f32(&mut rng) - 0.5) * 0.22,
                 ];
 
                 // Distinct ground launch sectors around the player/projector for each rocket in the salvo!
