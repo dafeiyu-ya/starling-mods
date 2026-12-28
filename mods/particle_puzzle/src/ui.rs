@@ -570,20 +570,20 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 Some(true) => {
                     state.message = Text::literal("▶ 继续");
                     let _ = host.set_overlay_message(
-                        Text::legacy("§e[粒子拼图] §a已定格当前成画，可自由飞行拍照"),
+                        Text::literal("§e[粒子拼图] §a已定格当前成画，可自由飞行拍照"),
                         false,
                     );
                 }
                 Some(false) => {
                     state.message = Text::literal("⏸ 定格");
                     let _ = host.set_overlay_message(
-                        Text::legacy("§e[粒子拼图] §f已取消定格，恢复自动连播"),
+                        Text::literal("§e[粒子拼图] §f已取消定格，恢复自动连播"),
                         false,
                     );
                 }
                 None => {
                     let _ = host.set_overlay_message(
-                        Text::legacy("§e[粒子拼图] §7当前没有进行中的演出可定格"),
+                        Text::literal("§e[粒子拼图] §7当前没有进行中的演出可定格"),
                         false,
                     );
                 }

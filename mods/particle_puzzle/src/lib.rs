@@ -705,7 +705,7 @@ impl BlockPart for ProjectorBlockPart {
             ];
             audio::play_cue(client, audio::AudioCue::WandChime(center));
             let _ = client.set_overlay_message(
-                Text::legacy(format!(
+                Text::literal(format!(
                     "§e[星辰指挥棒] §a已绑定投影仪 ({}, {}, {}) §7· 右键开演 / 潜行右键设参",
                     pos[0], pos[1], pos[2]
                 )),
@@ -778,24 +778,24 @@ struct ShowWandItemPart;
 
 #[mod_api::sunrise_part]
 impl ItemPart for ShowWandItemPart {
-    fn tooltip(&self, _host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
+    fn tooltip(&self, _host: &dyn ClientHost, event: &mut TooltipEvent<'_, '_>) {
         let bound_line = SHARED
             .lock()
             .ok()
             .and_then(|sh| sh.store.bound_projector.clone())
             .map(|(_, [x, y, z])| format!("§a已绑定投影仪：({x}, {y}, {z})"))
             .unwrap_or_else(|| "§c尚未绑定投影仪（请先右键投影仪方块）".to_owned());
-        event.lines.push((Text::legacy(bound_line), u32::MAX));
+        event.lines.push((Text::literal(bound_line), u32::MAX));
         event
             .lines
-            .push((Text::legacy("§7右键投影仪方块：绑定遥控目标"), u32::MAX));
+            .push((Text::literal("§7右键投影仪方块：绑定遥控目标"), u32::MAX));
         event.lines.push((
-            Text::legacy("§7右键空气：远程开演 / 切下一张 / 谢幕"),
+            Text::literal("§7右键空气：远程开演 / 切下一张 / 谢幕"),
             u32::MAX,
         ));
         event
             .lines
-            .push((Text::legacy("§7潜行右键空气：远程打开设置面板"), u32::MAX));
+            .push((Text::literal("§7潜行右键空气：远程打开设置面板"), u32::MAX));
     }
 
     fn use_item(
@@ -839,7 +839,7 @@ impl ItemPart for ShowWandItemPart {
                     drop(guard);
                     audio::play_cue(client, audio::AudioCue::WandDenied(cam));
                     let _ = client.set_overlay_message(
-                        Text::legacy(
+                        Text::literal(
                             "§e[星辰指挥棒] §c尚未绑定投影仪，请先右键投影仪方块进行绑定！",
                         ),
                         false,
@@ -881,7 +881,7 @@ impl ItemPart for ShowWandItemPart {
                 upload_preview_if_dirty_unlocked(client);
                 client.mod_screen_open(MOD_ID);
                 let _ = client.set_overlay_message(
-                    Text::legacy("§e[星辰指挥棒] §f已远程打开投影仪设置面板"),
+                    Text::literal("§e[星辰指挥棒] §f已远程打开投影仪设置面板"),
                     false,
                 );
             }
@@ -893,7 +893,7 @@ impl ItemPart for ShowWandItemPart {
                     }
                     Ok(None) => {
                         let _ = client.set_overlay_message(
-                            Text::legacy("§e[星辰指挥棒] §f已远程启动夜空拼图演出"),
+                            Text::literal("§e[星辰指挥棒] §f已远程启动夜空拼图演出"),
                             false,
                         );
                     }
@@ -906,7 +906,7 @@ impl ItemPart for ShowWandItemPart {
                 audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 request_next_slide(client);
                 let _ = client.set_overlay_message(
-                    Text::legacy("§e[星辰指挥棒] §f正在丝滑切入下一张相册图片…"),
+                    Text::literal("§e[星辰指挥棒] §f正在丝滑切入下一张相册图片…"),
                     false,
                 );
                 if show_tips {
@@ -919,7 +919,7 @@ impl ItemPart for ShowWandItemPart {
                 audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 request_dissolve_show(client);
                 let _ = client.set_overlay_message(
-                    Text::legacy("§e[星辰指挥棒] §f已远程触发夜空谢幕"),
+                    Text::literal("§e[星辰指挥棒] §f已远程触发夜空谢幕"),
                     false,
                 );
                 if show_tips {
@@ -931,7 +931,7 @@ impl ItemPart for ShowWandItemPart {
                 audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
                 request_stop_show(client);
                 let _ = client.set_overlay_message(
-                    Text::legacy("§e[星辰指挥棒] §f已停止当前演出与音乐"),
+                    Text::literal("§e[星辰指挥棒] §f已停止当前演出与音乐"),
                     false,
                 );
                 if show_tips {
@@ -1488,14 +1488,14 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             match held {
                 Some(true) => {
                     let _ = host.set_overlay_message(
-                        Text::legacy("§e[粒子拼图] §a已定格当前成画（可自由飞行拍照，再点定格恢复）"),
+                        Text::literal("§e[粒子拼图] §a已定格当前成画（可自由飞行拍照，再点定格恢复）"),
                         false,
                     );
                     "§e[粒子拼图]§r 已定格当前成画，可自由飞行拍大片！再次执行 /puzzle hold 恢复自动连播。".to_owned()
                 }
                 Some(false) => {
                     let _ = host.set_overlay_message(
-                        Text::legacy("§e[粒子拼图] §f已恢复自动播放"),
+                        Text::literal("§e[粒子拼图] §f已恢复自动播放"),
                         false,
                     );
                     "§e[粒子拼图]§r 已取消定格，恢复自动连播。".to_owned()
