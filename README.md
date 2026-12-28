@@ -23,6 +23,7 @@
 
 ```text
 starling-mods/
+├── AGENTS.md                  # AI 协作手册（三仓库分工、云端编译与实战避坑指南）
 ├── README.md                  # 仓库总览与模组清单
 ├── scripts/
 │   └── pack_smod.py           # 自动校验并批量打包 mods/ 下所有模组为 .smod
