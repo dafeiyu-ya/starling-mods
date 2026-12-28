@@ -1481,24 +1481,24 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             }
         }
         "hold" => {
-            let held = SHARED
+            let paused = SHARED
                 .lock()
                 .ok()
-                .and_then(|mut sh| sh.active_show.as_mut().map(|s| s.toggle_hold()));
-            match held {
+                .and_then(|mut sh| sh.active_show.as_mut().map(|s| s.toggle_pause()));
+            match paused {
                 Some(true) => {
                     let _ = host.set_overlay_message(
-                        Text::literal("§e[粒子拼图] §a已定格当前成画（可自由飞行拍照，再点定格恢复）"),
+                        Text::literal("§e[粒子拼图] §a时间已定格！可自由穿梭于 3D 拼图与烟花之间拍照"),
                         false,
                     );
-                    "§e[粒子拼图]§r 已定格当前成画，可自由飞行拍大片！再次执行 /puzzle hold 恢复自动连播。".to_owned()
+                    "§e[粒子拼图]§r 时间已定格！所有 3D 飞行拼图、烟花与粒子已凝固在空中，再次执行 /puzzle hold 恢复流动。".to_owned()
                 }
                 Some(false) => {
                     let _ = host.set_overlay_message(
-                        Text::literal("§e[粒子拼图] §f已恢复自动播放"),
+                        Text::literal("§e[粒子拼图] §f时间已恢复流动"),
                         false,
                     );
-                    "§e[粒子拼图]§r 已取消定格，恢复自动连播。".to_owned()
+                    "§e[粒子拼图]§r 时间已恢复流动。".to_owned()
                 }
                 None => "§e[粒子拼图]§r 当前没有正在进行的演出。".to_owned(),
             }

@@ -146,13 +146,13 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     let row_h = 20.0;
     let row_gap = 26.0;
 
-    let (snap, previewing, is_held) = SHARED
+    let (snap, previewing, is_paused) = SHARED
         .lock()
         .map(|s| {
             (
                 s.editing.clone(),
                 s.previewing_music,
-                s.active_show.as_ref().is_some_and(|a| a.slideshow_held),
+                s.active_show.as_ref().is_some_and(|a| a.paused),
             )
         })
         .unwrap_or_default();
@@ -560,26 +560,30 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     ));
     event.widgets.add_button(Button::new(
         [lay.x0 + trigger_w + 4.0, lay.footer_y, act_w, row_h],
-        Text::literal(if is_held { "▶ 继续" } else { "⏸ 定格" }),
+        Text::literal(if is_paused {
+            "▶ 继续"
+        } else {
+            "⏸ 定格"
+        }),
         move |state, host| {
-            let held = SHARED
+            let paused = SHARED
                 .lock()
                 .ok()
-                .and_then(|mut sh| sh.active_show.as_mut().map(|s| s.toggle_hold()));
-            match held {
+                .and_then(|mut sh| sh.active_show.as_mut().map(|s| s.toggle_pause()));
+            match paused {
                 Some(true) => {
                     state.message = Text::literal("▶ 继续");
                     let _ = host.set_overlay_message(
-                        Text::literal("§e[粒子拼图] §a已定格当前成画，可自由飞行拍照"),
+                        Text::literal(
+                            "§e[粒子拼图] §a时间已定格！可自由穿梭于 3D 拼图与烟花之间拍照",
+                        ),
                         false,
                     );
                 }
                 Some(false) => {
                     state.message = Text::literal("⏸ 定格");
-                    let _ = host.set_overlay_message(
-                        Text::literal("§e[粒子拼图] §f已取消定格，恢复自动连播"),
-                        false,
-                    );
+                    let _ = host
+                        .set_overlay_message(Text::literal("§e[粒子拼图] §f时间已恢复流动"), false);
                 }
                 None => {
                     let _ = host.set_overlay_message(

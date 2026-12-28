@@ -184,8 +184,8 @@ pub struct ActiveShow {
     rng: u64,
     launched_cue: bool,
     dissolve_cued: bool,
-    /// When true, pauses auto-advance / auto-dissolve on the completed 3D canvas for photo/video shooting!
-    pub slideshow_held: bool,
+    /// True bullet-time freeze: freezes ALL 3D flying pieces, exploding fireworks & stardust mid-air!
+    pub paused: bool,
     slideshow_handoff_at: Option<f32>,
     slideshow_dispatched: bool,
     firework_cooldown: f32,
@@ -520,7 +520,7 @@ impl ActiveShow {
             rng,
             launched_cue: false,
             dissolve_cued: false,
-            slideshow_held: false,
+            paused: false,
             slideshow_handoff_at: None,
             slideshow_dispatched: false,
             firework_cooldown: 2.2,
@@ -553,17 +553,10 @@ impl ActiveShow {
         self.particles.extend(old);
     }
 
-    /// Toggle hold/freeze on the completed 3D artwork (returns the new `held` state).
-    pub fn toggle_hold(&mut self) -> bool {
-        self.slideshow_held = !self.slideshow_held;
-        if !self.slideshow_held
-            && self.play_mode == PlayMode::Slideshow
-            && self.phase == ShowPhase::Completed
-            && self.elapsed >= self.completed_at + 3.2
-        {
-            self.trigger_slideshow_handoff();
-        }
-        self.slideshow_held
+    /// Toggle true bullet-time freeze at ANY moment during assembly, fireworks, or completion!
+    pub fn toggle_pause(&mut self) -> bool {
+        self.paused = !self.paused;
+        self.paused
     }
 
     /// Initiate a graceful dissolve-to-next-slide transition (auto or wand-triggered).
@@ -571,7 +564,7 @@ impl ActiveShow {
         if self.slideshow_handoff_at.is_some() || self.slideshow_dispatched {
             return;
         }
-        self.slideshow_held = false;
+        self.paused = false;
         self.slideshow_handoff_at = Some(self.elapsed);
         self.begin_dissolve();
     }
@@ -616,8 +609,8 @@ impl ActiveShow {
         (since * 1.15).sin() * 0.28 * smooth
     }
 
-    /// Ultra-gentle 3D floating sway basis `(right, up, forward)` once completed (`±2.8°` yaw, `±1.6°` pitch)
-    /// so the finished sky painting feels suspended in true 3D space from every viewing angle!
+    /// Graceful 3D floating sway basis `(right, up, forward)` once completed (`±4.8°` yaw, `±2.4°` pitch)
+    /// so the deep beveled crystal slab showcases unmistakable 3D parallax from every viewing angle!
     pub fn completed_sway_axes(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         if self.phase != ShowPhase::Completed {
             return (self.right_axis, self.up_axis, self.forward_axis);
@@ -625,8 +618,8 @@ impl ActiveShow {
         let since = (self.elapsed - self.completed_at).max(0.0);
         let ramp = (since / 2.0).clamp(0.0, 1.0);
         let smooth = ramp * ramp * (3.0 - 2.0 * ramp);
-        let pitch = (since * 0.42 + 1.1).sin() * 0.028 * smooth;
-        let yaw = (since * 0.56).sin() * 0.048 * smooth;
+        let pitch = (since * 0.44 + 1.1).sin() * 0.042 * smooth;
+        let yaw = (since * 0.58).sin() * 0.084 * smooth;
         rotate_basis(
             self.right_axis,
             self.up_axis,
@@ -654,13 +647,13 @@ impl ActiveShow {
         let breath = self.canvas_breath_offset();
         let (r_ax, u_ax, n_ax) = self.completed_sway_axes();
         let total_w = self.cell_w * f32::from(self.puzzle.cols);
-        let max_curve = (total_w * 0.082).clamp(0.90, 1.90);
-        // Morph smoothly from flat (0) into the graceful 3D curved panorama arc as seams fuse!
+        // Pronounced IMAX-style 3D concave curve (2.2..3.8 blocks) + deep 0.90-block 3D crystal frame!
+        let max_curve = (total_w * 0.165).clamp(2.2, 3.8);
         let curve_factor = if self.phase == ShowPhase::Dissolving {
             1.0
         } else {
             let since = (self.elapsed - self.completed_at).max(0.0);
-            ease_in_out_cubic(((since - 0.35) / 1.45).clamp(0.0, 1.0))
+            ease_in_out_cubic(((since - 0.25) / 1.35).clamp(0.0, 1.0))
         };
         Some(FullCanvasPose {
             center: [
@@ -674,7 +667,7 @@ impl ActiveShow {
             half_w: total_w * 0.5,
             half_h: self.cell_h * f32::from(self.puzzle.rows) * 0.5,
             curve_depth: max_curve * curve_factor,
-            slab_thickness: 0.26 + 0.12 * curve_factor,
+            slab_thickness: 0.55 + 0.35 * curve_factor,
             theme_rgb: self.theme_rgb,
             alpha,
         })
@@ -684,6 +677,7 @@ impl ActiveShow {
         if self.phase == ShowPhase::Dissolving {
             return;
         }
+        self.paused = false;
         self.phase = ShowPhase::Dissolving;
         self.dissolve_start = self.elapsed;
         let is_curtain = self.finale_style == FinaleStyle::FireworkCurtain;
@@ -778,6 +772,14 @@ impl ActiveShow {
     }
 
     pub fn tick(&mut self, dt_raw: f32) -> TickOutcome {
+        // True bullet-time freeze: pause ALL animation, fireworks, particles & timers in mid-air!
+        if self.paused {
+            return TickOutcome {
+                alive: true,
+                advance_slideshow: false,
+                cues: Vec::new(),
+            };
+        }
         let dt = dt_raw.clamp(0.0, 0.1);
         self.elapsed += dt;
         self.music_clock += dt;
@@ -819,14 +821,12 @@ impl ActiveShow {
                 advance_slideshow = true;
             }
         } else if self.play_mode == PlayMode::Slideshow
-            && !self.slideshow_held
             && self.phase == ShowPhase::Completed
             && !self.slideshow_dispatched
             && self.elapsed >= self.completed_at + 3.2
         {
             self.trigger_slideshow_handoff();
         } else if self.play_mode == PlayMode::Single
-            && !self.slideshow_held
             && self.phase == ShowPhase::Completed
             && self.auto_dissolve
             && self.elapsed >= self.completed_at + 14.0
@@ -1917,14 +1917,14 @@ fn compute_track_pose(
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
         let r = [tr.stage_rot[0], tr.stage_rot[1] + spin, tr.stage_rot[2]];
-        (c, r, alpha, 0.96 + 0.04 * alpha, flash, 0.24)
+        (c, r, alpha, 0.96 + 0.04 * alpha, flash, 0.55)
     } else if elapsed < tr.t_fly_start {
         let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.24;
         let spin = (elapsed - tr.t_burst) * 0.16;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
         let r = [tr.stage_rot[0], tr.stage_rot[1] + spin, tr.stage_rot[2]];
-        (c, r, 1.0, 1.0, 0.16, 0.24)
+        (c, r, 1.0, 1.0, 0.16, 0.55)
     } else if elapsed < tr.t_fly_end {
         // True 3D curved Bezier swoop from foreground/background/flank into final canvas slot!
         let u = ((elapsed - tr.t_fly_start) / (tr.t_fly_end - tr.t_fly_start)).clamp(0.0, 1.0);
@@ -1948,11 +1948,11 @@ fn compute_track_pose(
             (tr.stage_rot[1] + spin_end) * rem,
             tr.stage_rot[2] * rem,
         ];
-        (c, r, 1.0, 1.0, 0.12 * (1.0 - u), 0.26)
+        (c, r, 1.0, 1.0, 0.12 * (1.0 - u), 0.55)
     } else {
         let since = (elapsed - tr.t_fly_end).max(0.0);
         let snap_flash = (1.0 - since / 0.38).clamp(0.0, 1.0) * 0.42;
-        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash, 0.26)
+        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash, 0.55)
     };
 
     let (right_axis, up_axis, normal_axis) =

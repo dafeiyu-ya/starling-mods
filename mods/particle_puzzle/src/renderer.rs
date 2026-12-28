@@ -1013,56 +1013,56 @@ fn push_full_curved_slab_vertices(
     ];
     let front_color = [rgb_gain, rgb_gain, rgb_gain, alpha_u8];
 
-    // 1. Curved translucent back crystal plate
+    // 1. Curved translucent back crystal bezel (1.045x wider than front artwork -> unmistakably 3D
+    //    even from dead-center front view, with 0.90-block deep perspective parallax!)
+    let bezel_outset = -0.045_f32;
     for i in 0..CURVE_SEGS {
         let u0 = i as f32 / CURVE_SEGS as f32;
         let u1 = (i + 1) as f32 / CURVE_SEGS as f32;
         let verts = [
-            (sample_pt(u0, 1.0, 0.0, true), [u0, 0.0]),
-            (sample_pt(u0, -1.0, 0.0, true), [u0, 1.0]),
-            (sample_pt(u1, -1.0, 0.0, true), [u1, 1.0]),
-            (sample_pt(u1, 1.0, 0.0, true), [u1, 0.0]),
+            (sample_pt(u0, 1.0, bezel_outset, true), [u0, 0.0]),
+            (sample_pt(u0, -1.0, bezel_outset, true), [u0, 1.0]),
+            (sample_pt(u1, -1.0, bezel_outset, true), [u1, 1.0]),
+            (sample_pt(u1, 1.0, bezel_outset, true), [u1, 0.0]),
         ];
         push_quad_bytes(buf, verts, back_color);
     }
 
-    // 2. Physical 3D curved top/bottom/left/right crystal thickness walls (inset 2% inside feathered rim)
-    let rim_inset = 0.020_f32;
+    // 2. Angled 3D beveled crystal thickness walls sloping from front rim -> wider back bezel
+    //    (visible from BOTH front view AND side/bottom angles like a floating 3D crystal relief!)
+    let front_inset = 0.014_f32;
     for i in 0..CURVE_SEGS {
         let u0 = i as f32 / CURVE_SEGS as f32;
         let u1 = (i + 1) as f32 / CURVE_SEGS as f32;
         let su0 = 0.04 + u0 * 0.92;
         let su1 = 0.04 + u1 * 0.92;
-        // Top beveled wall
         let top_wall = [
-            (sample_pt(u0, 1.0, rim_inset, false), [su0, 0.04]),
-            (sample_pt(u0, 1.0, rim_inset, true), [su0, 0.06]),
-            (sample_pt(u1, 1.0, rim_inset, true), [su1, 0.06]),
-            (sample_pt(u1, 1.0, rim_inset, false), [su1, 0.04]),
+            (sample_pt(u0, 1.0, front_inset, false), [su0, 0.04]),
+            (sample_pt(u0, 1.0, bezel_outset, true), [su0, 0.06]),
+            (sample_pt(u1, 1.0, bezel_outset, true), [su1, 0.06]),
+            (sample_pt(u1, 1.0, front_inset, false), [su1, 0.04]),
         ];
         push_quad_bytes(buf, top_wall, rim_color);
-        // Bottom beveled wall
         let bot_wall = [
-            (sample_pt(u0, -1.0, rim_inset, false), [su0, 0.96]),
-            (sample_pt(u0, -1.0, rim_inset, true), [su0, 0.94]),
-            (sample_pt(u1, -1.0, rim_inset, true), [su1, 0.94]),
-            (sample_pt(u1, -1.0, rim_inset, false), [su1, 0.96]),
+            (sample_pt(u0, -1.0, front_inset, false), [su0, 0.96]),
+            (sample_pt(u0, -1.0, bezel_outset, true), [su0, 0.94]),
+            (sample_pt(u1, -1.0, bezel_outset, true), [su1, 0.94]),
+            (sample_pt(u1, -1.0, front_inset, false), [su1, 0.96]),
         ];
         push_quad_bytes(buf, bot_wall, rim_color);
     }
-    // Left & right vertical crystal thickness walls
     let left_wall = [
-        (sample_pt(0.0, 1.0, rim_inset, false), [0.04, 0.04]),
-        (sample_pt(0.0, -1.0, rim_inset, false), [0.04, 0.96]),
-        (sample_pt(0.0, -1.0, rim_inset, true), [0.06, 0.96]),
-        (sample_pt(0.0, 1.0, rim_inset, true), [0.06, 0.04]),
+        (sample_pt(0.0, 1.0, front_inset, false), [0.04, 0.04]),
+        (sample_pt(0.0, -1.0, front_inset, false), [0.04, 0.96]),
+        (sample_pt(0.0, -1.0, bezel_outset, true), [0.06, 0.96]),
+        (sample_pt(0.0, 1.0, bezel_outset, true), [0.06, 0.04]),
     ];
     push_quad_bytes(buf, left_wall, rim_color);
     let right_wall = [
-        (sample_pt(1.0, 1.0, rim_inset, false), [0.96, 0.04]),
-        (sample_pt(1.0, -1.0, rim_inset, false), [0.96, 0.96]),
-        (sample_pt(1.0, -1.0, rim_inset, true), [0.94, 0.96]),
-        (sample_pt(1.0, 1.0, rim_inset, true), [0.94, 0.04]),
+        (sample_pt(1.0, 1.0, front_inset, false), [0.96, 0.04]),
+        (sample_pt(1.0, -1.0, front_inset, false), [0.96, 0.96]),
+        (sample_pt(1.0, -1.0, bezel_outset, true), [0.94, 0.96]),
+        (sample_pt(1.0, 1.0, bezel_outset, true), [0.94, 0.04]),
     ];
     push_quad_bytes(buf, right_wall, rim_color);
 
@@ -1100,48 +1100,53 @@ fn push_piece_quad_vertices(
 
     let [u0, v0, u1, v1] = uv;
     let alpha_u8 = (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let make_verts = |ox: f64, oy: f64, oz: f64| -> [([f32; 3], [f32; 2]); 4] {
+    let make_verts = |ox: f64, oy: f64, oz: f64, scale: f64| -> [([f32; 3], [f32; 2]); 4] {
         let bx = cx + ox;
         let by = cy + oy;
         let bz = cz + oz;
+        let srx = rx * scale;
+        let sry = ry * scale;
+        let srz = rz * scale;
+        let sux = ux * scale;
+        let suy = uy * scale;
+        let suz = uz * scale;
         [
             (
                 [
-                    (bx - rx + ux) as f32,
-                    (by - ry + uy) as f32,
-                    (bz - rz + uz) as f32,
+                    (bx - srx + sux) as f32,
+                    (by - sry + suy) as f32,
+                    (bz - srz + suz) as f32,
                 ],
                 [u0, v0],
             ),
             (
                 [
-                    (bx - rx - ux) as f32,
-                    (by - ry - uy) as f32,
-                    (bz - rz - uz) as f32,
+                    (bx - srx - sux) as f32,
+                    (by - sry - suy) as f32,
+                    (bz - srz - suz) as f32,
                 ],
                 [u0, v1],
             ),
             (
                 [
-                    (bx + rx - ux) as f32,
-                    (by + ry - uy) as f32,
-                    (bz + rz - uz) as f32,
+                    (bx + srx - sux) as f32,
+                    (by + sry - suy) as f32,
+                    (bz + srz - suz) as f32,
                 ],
                 [u1, v1],
             ),
             (
                 [
-                    (bx + rx + ux) as f32,
-                    (by + ry + uy) as f32,
-                    (bz + rz + uz) as f32,
+                    (bx + srx + sux) as f32,
+                    (by + sry + suy) as f32,
+                    (bz + srz + suz) as f32,
                 ],
                 [u1, v0],
             ),
         ]
     };
 
-    // 3D extruded translucent holographic crystal thickness ALWAYS placed on the side FARTHER
-    // from the camera so 360° front & back viewing renders cleanly with zero back-face bleed!
+    // Bold 3D holographic crystal backing slab (1.03x wider + 0.55-block deep on camera-far side!)
     if pose.depth_thickness > 0.015 {
         let dot_cam = (-cx as f32) * pose.normal_axis[0]
             + (-cy as f32) * pose.normal_axis[1]
@@ -1150,26 +1155,26 @@ fn push_piece_quad_vertices(
         let nx = f64::from(pose.normal_axis[0] * pose.depth_thickness * back_sign);
         let ny = f64::from(pose.normal_axis[1] * pose.depth_thickness * back_sign);
         let nz = f64::from(pose.normal_axis[2] * pose.depth_thickness * back_sign);
-        let back_r = ((u16::from(rgb_gain) * 140) / 255) as u8;
-        let back_g = ((u16::from(rgb_gain) * 125) / 255) as u8;
-        let back_b = ((u16::from(rgb_gain) * 185) / 255) as u8;
-        let back_a1 = ((u16::from(alpha_u8) * u16::from(alpha_u8) * 120) / (255 * 255)) as u8;
-        let back_a2 = ((u16::from(alpha_u8) * u16::from(alpha_u8) * 165) / (255 * 255)) as u8;
+        let back_r = ((u16::from(rgb_gain) * 155) / 255) as u8;
+        let back_g = ((u16::from(rgb_gain) * 140) / 255) as u8;
+        let back_b = ((u16::from(rgb_gain) * 215) / 255) as u8;
+        let back_a1 = ((u16::from(alpha_u8) * u16::from(alpha_u8) * 165) / (255 * 255)) as u8;
+        let back_a2 = ((u16::from(alpha_u8) * u16::from(alpha_u8) * 205) / (255 * 255)) as u8;
         if back_a1 > 6 {
             push_quad_bytes(
                 buf,
-                make_verts(nx, ny, nz),
+                make_verts(nx, ny, nz, 1.032),
                 [back_r, back_g, back_b, back_a1],
             );
             push_quad_bytes(
                 buf,
-                make_verts(nx * 0.52, ny * 0.52, nz * 0.52),
+                make_verts(nx * 0.50, ny * 0.50, nz * 0.50, 1.016),
                 [back_r, back_g, back_b, back_a2],
             );
         }
     }
 
-    let verts = make_verts(0.0, 0.0, 0.0);
+    let verts = make_verts(0.0, 0.0, 0.0, 1.0);
     push_quad_bytes(buf, verts, [rgb_gain, rgb_gain, rgb_gain, alpha_u8]);
 
     if pose.flash > 0.05 {

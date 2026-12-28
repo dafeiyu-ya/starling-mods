@@ -15,7 +15,7 @@
 
 | 模组名称 | 目录 | 模组 ID | 最新版本 | 运行端 | 核心简介 |
 | --- | --- | --- | --- | --- | --- |
-| **[粒子拼图投影仪](mods/particle_puzzle/README.md)** | [`mods/particle_puzzle/`](mods/particle_puzzle/) | `particle_puzzle` | `0.8.0` | 双端原生 | 3D 星盘投影仪方块 + 手持「星辰指挥棒」（强制绑定校验/潜行右键远程设参/中文悬浮说明/ActionBar轻提示）：成画为 3D 微弧环幕水晶立体厚板画卷、真 3D 纵深烟花错位齐射、相册一键定格拍照、快捷节日字幕模板、节奏档位一键切换、全异步零卡顿、流式 OGG 循环与光影防过曝 |
+| **[粒子拼图投影仪](mods/particle_puzzle/README.md)** | [`mods/particle_puzzle/`](mods/particle_puzzle/) | `particle_puzzle` | `0.8.1` | 双端原生 | 3D 星盘投影仪方块 + 手持「星辰指挥棒」（强制绑定校验/潜行右键远程设参/中文悬浮说明/ActionBar轻提示）：深立体 0.9 格斜切水晶环幕画卷与 0.55 格厚 3D 拼图块、全过程时间静止定格（可穿行于凝固的 3D 拼图与烟花间拍照）、快捷节日字幕模板、节奏档位、全异步零卡顿、流式 OGG 循环与光影防过曝 |
 
 ---
 
