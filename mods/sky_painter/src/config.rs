@@ -1,6 +1,7 @@
 //! Settings, brush presets, and JSON 3D artwork blueprint storage for Sky Painter (`v0.1.0`).
 
 use crate::canvas::Stroke;
+use crate::words::{DestroyMode, PowerTier, SpiritWord, WordScale};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -215,6 +216,10 @@ pub struct PainterSettings {
     pub symmetry: SymmetryMode,
     pub width: BrushWidth,
     pub distance: BrushDistance,
+    pub word: SpiritWord,
+    pub destroy_mode: DestroyMode,
+    pub power: PowerTier,
+    pub word_scale: WordScale,
 }
 
 impl PainterSettings {

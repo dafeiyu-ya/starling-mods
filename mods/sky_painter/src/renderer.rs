@@ -1,12 +1,15 @@
-//! Silky GPU-batched 3D light-stroke renderer for Sky Painter (`v0.1.0`):
+//! Silky GPU-batched 3D light-stroke & calligraphic Spirit Word renderer (`v0.2.0`):
 //! - Uses one procedural GLSL `Additive` pipeline (`sky_painter:stroke_glow`, zero textures!)
-//!   to render ALL 4 brush styles (Ribbon, Stardust, StarChain, Aurora), live brush nib cursors,
-//!   symmetry guides, and floating stardust motes in ONE draw call!
-//! - Automatically scales additive intensity when a shader pack is active (`pack_active`) to
-//!   prevent bloom blow-out under Photon / BSL / Complementary.
+//!   to render ALL 4 brush styles, live brush nib cursors, symmetry guides, floating stardust,
+//!   mid-air calligraphy writing guide + live strokes + Daoist seal rings, AND giant flying
+//!   3D glowing Chinese Spirit Words (`杀/治/雷/火/镇/起`) in ONE draw call!
+//! - Automatically scales additive intensity when a shader pack is active (`pack_active`).
 
 use crate::canvas::{SkyCanvas, apply_symmetry, brush_tip_world};
 use crate::config::{BrushColor, BrushStyle, PainterSettings, SymmetryMode};
+use crate::words::{
+    ClientWordProjectile, SpiritWord, WordWritingState, lerp_rgb, sample_glyph_progress,
+};
 use mod_api::{
     DrawBindings, Identifier, MeshDraw, PipelineBlend, RegisterRenderPipelinesEvent,
     RenderPipeline, RenderPipelineRef, WorldDepth, WorldDrawContext, WorldQuad, WorldRenderView,
@@ -19,6 +22,13 @@ const UV_ORB: [f32; 2] = [0.0, 1.0];
 const UV_STAR: [f32; 2] = [2.0, 3.0];
 const UV_RIBBON: [f32; 2] = [4.0, 5.0];
 const UV_AURORA: [f32; 2] = [6.0, 7.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldBrushKind {
+    None,
+    LightBrush,
+    WordBrush,
+}
 
 pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
     let Ok(vsh) = Identifier::parse("minecraft:core/position_tex_color") else {
@@ -60,7 +70,9 @@ impl RenderState {
         draw: &mut dyn WorldDrawContext,
         canvas: &SkyCanvas,
         settings: &PainterSettings,
-        holding_brush: bool,
+        word_writing: Option<&WordWritingState>,
+        word_projectiles: &[ClientWordProjectile],
+        held: HeldBrushKind,
         pack_active: bool,
     ) {
         let dim = view.camera.dimension.as_str();
@@ -75,7 +87,7 @@ impl RenderState {
         self.fallback_quads.clear();
         let use_shader = self.pipeline.is_some();
 
-        // 1. Committed strokes in this dimension (respecting replay progress if replaying!)
+        // 1. Committed Light Brush strokes in this dimension (respecting replay progress)
         let mut budget: Option<usize> = canvas.replay.map(|r| r.revealed_points.ceil() as usize);
         for stroke in &canvas.strokes {
             if stroke.dimension != dim {
@@ -108,7 +120,7 @@ impl RenderState {
             }
         }
 
-        // 2. Live actively-drawn stroke branches
+        // 2. Live actively-drawn Light Brush stroke branches
         if let Some(act) = &canvas.active
             && act.dimension == dim
         {
@@ -128,7 +140,6 @@ impl RenderState {
                     );
                 }
             }
-            // Subtle symmetry axis / center indicator while drawing in MirrorLR or Mandala6 mode
             if use_shader && act.symmetry != SymmetryMode::Free {
                 let a = act.anchor;
                 let guide_a = scale_a(115);
@@ -169,54 +180,73 @@ impl RenderState {
             }
         }
 
-        // 3. Live glowing 3D brush nib cursor when holding the brush (or actively drawing!)
-        if holding_brush || canvas.active.is_some() {
-            let tip = brush_tip_world(
-                cam,
-                view.camera.yaw,
-                view.camera.pitch,
-                settings.distance.blocks(),
-            );
-            let tip_rgb = settings.color.rgb_at(0.0, anim_time);
-            let pulse = 0.85 + 0.15 * (anim_time * 6.0).sin();
-            let a_main = scale_a((pulse * 225.0).round() as u32);
-            let sz = settings.width.half_width() * 1.45;
-            if use_shader {
-                push_gl_billboard(
-                    &mut self.verts,
-                    cam,
-                    tip,
-                    cam_right,
-                    cam_up,
-                    sz,
-                    sz,
-                    UV_STAR,
-                    (a_main << 24) | tip_rgb,
+        // 3. Active mid-air Calligraphy Writing (`言灵符笔` Scheme A!)
+        if let Some(w) = word_writing
+            && w.dimension == dim
+        {
+            self.push_word_writing(cam, cam_right, cam_up, w, anim_time, use_shader, &scale_a);
+        }
+
+        // 4. Giant Flying 3D Glowing Spirit Words (`杀/治/雷/火/镇/起`)
+        for proj in word_projectiles {
+            if proj.dimension == dim {
+                self.push_word_projectile(
+                    cam, cam_right, cam_up, proj, anim_time, use_shader, &scale_a,
                 );
-                // Show faint symmetric ghost nibs if an anchor & symmetry mode are active!
-                if settings.symmetry != SymmetryMode::Free
-                    && let Some(anchor) = canvas.anchor
-                {
-                    let a_ghost = scale_a(115);
-                    for k in 1..settings.symmetry.count() {
-                        let gp = apply_symmetry(tip, anchor, settings.symmetry, k);
-                        push_gl_billboard(
-                            &mut self.verts,
-                            cam,
-                            gp,
-                            cam_right,
-                            cam_up,
-                            sz * 0.78,
-                            sz * 0.78,
-                            UV_STAR,
-                            (a_ghost << 24) | tip_rgb,
-                        );
+            }
+        }
+
+        // 5. Live glowing 3D brush nib cursor when holding either brush
+        if held != HeldBrushKind::None || canvas.active.is_some() {
+            let (dist, tip_rgb, sz) = match held {
+                HeldBrushKind::WordBrush => (3.8, settings.word.colors().0, 0.18),
+                _ => (
+                    settings.distance.blocks(),
+                    settings.color.rgb_at(0.0, anim_time),
+                    settings.width.half_width() * 1.45,
+                ),
+            };
+            if word_writing.is_none() {
+                let tip = brush_tip_world(cam, view.camera.yaw, view.camera.pitch, dist);
+                let pulse = 0.85 + 0.15 * (anim_time * 6.0).sin();
+                let a_main = scale_a((pulse * 225.0).round() as u32);
+                if use_shader {
+                    push_gl_billboard(
+                        &mut self.verts,
+                        cam,
+                        tip,
+                        cam_right,
+                        cam_up,
+                        sz,
+                        sz,
+                        UV_STAR,
+                        (a_main << 24) | tip_rgb,
+                    );
+                    if held == HeldBrushKind::LightBrush
+                        && settings.symmetry != SymmetryMode::Free
+                        && let Some(anchor) = canvas.anchor
+                    {
+                        let a_ghost = scale_a(115);
+                        for k in 1..settings.symmetry.count() {
+                            let gp = apply_symmetry(tip, anchor, settings.symmetry, k);
+                            push_gl_billboard(
+                                &mut self.verts,
+                                cam,
+                                gp,
+                                cam_right,
+                                cam_up,
+                                sz * 0.78,
+                                sz * 0.78,
+                                UV_STAR,
+                                (a_ghost << 24) | tip_rgb,
+                            );
+                        }
                     }
                 }
             }
         }
 
-        // 4. Floating sparks & dissolve stardust
+        // 6. Floating sparks, ink splashes & dissolve stardust
         for sp in &canvas.sparks {
             let life = (sp.age / sp.max_age).clamp(0.0, 1.0);
             let fade = (1.0 - life * life).clamp(0.0, 1.0);
@@ -266,6 +296,253 @@ impl RenderState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn push_word_writing(
+        &mut self,
+        cam: [f64; 3],
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        w: &WordWritingState,
+        anim_time: f32,
+        use_shader: bool,
+        scale_a: &impl Fn(u32) -> u32,
+    ) {
+        let (c_primary, c_secondary) = w.word.colors();
+        let half_ext = w.scale;
+        let to_world = |p2: [f32; 2]| -> [f64; 3] {
+            [
+                w.origin[0] + f64::from((w.right[0] * p2[0] + w.up[0] * p2[1]) * half_ext),
+                w.origin[1] + f64::from((w.right[1] * p2[0] + w.up[1] * p2[1]) * half_ext),
+                w.origin[2] + f64::from((w.right[2] * p2[0] + w.up[2] * p2[1]) * half_ext),
+            ]
+        };
+
+        // A. Faint golden guide watermark of the full character so the player sees what they're writing
+        if use_shader {
+            let guide_a = scale_a(62);
+            let (full_strokes, _) = sample_glyph_progress(w.word, 1.0);
+            for stroke in &full_strokes {
+                for seg in stroke.windows(2) {
+                    push_gl_ribbon(
+                        &mut self.verts,
+                        cam,
+                        cam_right,
+                        to_world(seg[0]),
+                        to_world(seg[1]),
+                        half_ext * 0.048,
+                        UV_RIBBON,
+                        (guide_a << 24) | c_secondary,
+                    );
+                }
+            }
+        }
+
+        // B. Live blazing written calligraphy strokes up to `w.progress`!
+        let (written, tip_2d) = sample_glyph_progress(w.word, w.progress);
+        let ready_boost = if w.progress >= 0.99 {
+            1.0 + 0.18 * (anim_time * 12.0).sin()
+        } else {
+            1.0
+        };
+        let stroke_hw = half_ext * 0.095 * ready_boost;
+        let core_a = scale_a(245);
+        for (si, stroke) in written.iter().enumerate() {
+            let n = stroke.len().max(2) as f32;
+            for (i, seg) in stroke.windows(2).enumerate() {
+                let t = i as f32 / n;
+                let taper = (t * 6.0).min(1.0).min(((1.0 - t) * 6.0).min(1.0)).max(0.45);
+                let col_t = (t * 0.7 + (si as f32) * 0.11).fract();
+                let rgb = lerp_rgb(c_primary, c_secondary, col_t);
+                let p0 = to_world(seg[0]);
+                let p1 = to_world(seg[1]);
+                if use_shader {
+                    push_gl_ribbon(
+                        &mut self.verts,
+                        cam,
+                        cam_right,
+                        p0,
+                        p1,
+                        stroke_hw * taper,
+                        UV_RIBBON,
+                        (core_a << 24) | rgb,
+                    );
+                } else {
+                    push_fallback_billboard(
+                        &mut self.fallback_quads,
+                        p0,
+                        cam_right,
+                        cam_up,
+                        stroke_hw,
+                        stroke_hw,
+                        (core_a << 24) | rgb,
+                    );
+                }
+            }
+        }
+
+        // C. Daoist Seal Ring forming around the character as progress fills up!
+        if use_shader {
+            let ring_r = half_ext * 1.28;
+            let segs = 28usize;
+            let draw_segs = ((segs as f32) * w.progress.clamp(0.05, 1.0)).ceil() as usize;
+            let ring_a = scale_a(if w.progress >= 0.99 { 215 } else { 130 });
+            let rot = anim_time * 1.4;
+            for i in 0..draw_segs {
+                let a0 = rot + (i as f32) * (std::f32::consts::TAU / segs as f32);
+                let a1 = rot + ((i + 1) as f32) * (std::f32::consts::TAU / segs as f32);
+                let q0 = to_world([
+                    a0.cos() * (ring_r / half_ext),
+                    a0.sin() * (ring_r / half_ext),
+                ]);
+                let q1 = to_world([
+                    a1.cos() * (ring_r / half_ext),
+                    a1.sin() * (ring_r / half_ext),
+                ]);
+                push_gl_ribbon(
+                    &mut self.verts,
+                    cam,
+                    cam_right,
+                    q0,
+                    q1,
+                    half_ext * 0.042,
+                    UV_RIBBON,
+                    (ring_a << 24) | c_secondary,
+                );
+            }
+
+            // D. Blazing pen-tip star moving at the exact active ink stroke head!
+            let tip_world = to_world(tip_2d);
+            let tip_sz = half_ext * (if w.progress >= 0.99 { 0.32 } else { 0.24 });
+            push_gl_billboard(
+                &mut self.verts,
+                cam,
+                tip_world,
+                cam_right,
+                cam_up,
+                tip_sz,
+                tip_sz,
+                UV_STAR,
+                (scale_a(250) << 24) | 0xFF_FFF0,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_word_projectile(
+        &mut self,
+        cam: [f64; 3],
+        cam_right: [f32; 3],
+        cam_up: [f32; 3],
+        proj: &ClientWordProjectile,
+        anim_time: f32,
+        use_shader: bool,
+        scale_a: &impl Fn(u32) -> u32,
+    ) {
+        let life = (proj.age / proj.max_age.max(0.05)).clamp(0.0, 1.0);
+        // Dramatic scale-up flash on launch, crisp hold, then smooth dissolve fade at the end!
+        let launch_pop = (proj.age * 7.5).min(1.0);
+        let fade = if life > 0.80 {
+            ((1.0 - life) / 0.20).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let half_ext = proj.scale * (0.85 + 0.35 * launch_pop);
+        let center = proj.current_pos();
+        let (c_primary, c_secondary) = proj.word.colors();
+
+        // For Seal (`镇`), lay the giant golden character horizontally hovering over targets once settled!
+        let (ax_r, ax_u) = if proj.word == SpiritWord::Seal && proj.age > 0.55 {
+            let spin = (proj.age - 0.55) * 1.1;
+            let (s, c) = spin.sin_cos();
+            ([c, 0.0, s], [-s, 0.0, c])
+        } else {
+            (proj.right, proj.up)
+        };
+
+        let to_world = |p2: [f32; 2]| -> [f64; 3] {
+            [
+                center[0] + f64::from((ax_r[0] * p2[0] + ax_u[0] * p2[1]) * half_ext),
+                center[1] + f64::from((ax_r[1] * p2[0] + ax_u[1] * p2[1]) * half_ext),
+                center[2] + f64::from((ax_r[2] * p2[0] + ax_u[2] * p2[1]) * half_ext),
+            ]
+        };
+
+        let (strokes, _) = sample_glyph_progress(proj.word, 1.0);
+        let core_a = scale_a((245.0 * fade).round() as u32);
+        let halo_a = scale_a((125.0 * fade).round() as u32);
+        let base_hw = half_ext * 0.115;
+
+        for (si, stroke) in strokes.iter().enumerate() {
+            let n = stroke.len().max(2) as f32;
+            for (i, seg) in stroke.windows(2).enumerate() {
+                let t = i as f32 / n;
+                let taper = (t * 5.0).min(1.0).min(((1.0 - t) * 5.0).min(1.0)).max(0.5);
+                let col_t = (t * 0.75 + anim_time * 0.6 + (si as f32) * 0.13).fract();
+                let rgb = lerp_rgb(c_primary, c_secondary, col_t);
+                let p0 = to_world(seg[0]);
+                let p1 = to_world(seg[1]);
+                if use_shader {
+                    // Wide radiant outer aura pass
+                    push_gl_ribbon(
+                        &mut self.verts,
+                        cam,
+                        cam_right,
+                        p0,
+                        p1,
+                        base_hw * taper * 1.95,
+                        UV_RIBBON,
+                        (halo_a << 24) | c_primary,
+                    );
+                    // Crisp blazing calligraphy core pass
+                    push_gl_ribbon(
+                        &mut self.verts,
+                        cam,
+                        cam_right,
+                        p0,
+                        p1,
+                        base_hw * taper,
+                        UV_RIBBON,
+                        (core_a << 24) | rgb,
+                    );
+                } else {
+                    push_fallback_billboard(
+                        &mut self.fallback_quads,
+                        p0,
+                        cam_right,
+                        cam_up,
+                        base_hw,
+                        base_hw,
+                        (core_a << 24) | rgb,
+                    );
+                }
+            }
+        }
+
+        // Rotating spiritual seal halo ring around the flying Chinese character!
+        if use_shader {
+            let ring_r = 1.32_f32;
+            let segs = 24usize;
+            let rot = anim_time * 2.8;
+            let ring_a = scale_a((165.0 * fade).round() as u32);
+            for i in 0..segs {
+                let a0 = rot + (i as f32) * (std::f32::consts::TAU / segs as f32);
+                let a1 = rot + ((i + 1) as f32) * (std::f32::consts::TAU / segs as f32);
+                let q0 = to_world([a0.cos() * ring_r, a0.sin() * ring_r]);
+                let q1 = to_world([a1.cos() * ring_r, a1.sin() * ring_r]);
+                push_gl_ribbon(
+                    &mut self.verts,
+                    cam,
+                    cam_right,
+                    q0,
+                    q1,
+                    half_ext * 0.055,
+                    UV_RIBBON,
+                    (ring_a << 24) | c_secondary,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_stroke(
         &mut self,
         cam: [f64; 3],
@@ -285,7 +562,6 @@ impl RenderState {
                 let a8 = scale_a(228);
                 for (i, w) in pts.windows(2).enumerate() {
                     let t = i as f32 / len_f;
-                    // Gentle calligraphy taper at the start & end of each stroke
                     let end_taper = (t * 8.0).min(1.0).min(((1.0 - t) * 8.0).min(1.0)).max(0.32);
                     let rgb = color.rgb_at(t, anim_time);
                     let hw = half_width * end_taper;
@@ -346,7 +622,6 @@ impl RenderState {
                 }
             }
             BrushStyle::StarChain => {
-                // Fine connecting thread + gleaming 4-point celestial diamond stars!
                 let a_link = scale_a(110);
                 for (i, w) in pts.windows(2).enumerate() {
                     let t = i as f32 / len_f;

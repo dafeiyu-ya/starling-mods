@@ -447,6 +447,25 @@ impl SkyCanvas {
         }
     }
 
+    pub fn spawn_word_spark(&mut self, pos: [f64; 3], rgb: u32, is_star: bool) {
+        if self.sparks.len() >= MAX_SPARKS {
+            return;
+        }
+        self.sparks.push(Spark {
+            pos,
+            vel: [
+                (next_f32(&mut self.rng) - 0.5) * 1.4,
+                0.25 + next_f32(&mut self.rng) * 0.85,
+                (next_f32(&mut self.rng) - 0.5) * 1.4,
+            ],
+            age: 0.0,
+            max_age: 0.70 + next_f32(&mut self.rng) * 0.65,
+            size: if is_star { 0.16 } else { 0.095 },
+            rgb,
+            is_star,
+        });
+    }
+
     fn spawn_dissolve_spark(&mut self, pos: [f64; 3], rgb: u32) {
         if self.sparks.len() >= MAX_SPARKS {
             return;

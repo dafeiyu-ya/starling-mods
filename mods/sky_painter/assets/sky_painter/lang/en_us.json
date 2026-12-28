@@ -1,5 +1,6 @@
 {
   "item.sky_painter.light_brush": "Starlight Brush",
-  "itemGroup.sky_painter.sky_painter": "Sky Painter",
-  "sky_painter.screen.title": "Sky Painter Palette"
+  "item.sky_painter.word_brush": "Spirit Word Brush",
+  "itemGroup.sky_painter": "Sky Painter",
+  "itemGroup.sky_painter.sky_painter": "Sky Painter"
 }
