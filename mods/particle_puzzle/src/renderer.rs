@@ -272,7 +272,14 @@ impl RenderState {
         let cam = view.camera.position;
         let (cam_right, cam_up) = camera_billboard_axes(view.camera.yaw, view.camera.pitch);
 
-        let poses = show.piece_poses();
+        // Sort translucent 3D jigsaw pieces strictly FAR-TO-NEAR from the camera so foreground
+        // and deep-background pieces NEVER suffer out-of-order alpha occlusion!
+        let mut poses = show.piece_poses();
+        poses.sort_by(|a, b| {
+            let da = dist_sq(a.center, cam);
+            let db = dist_sq(b.center, cam);
+            db.total_cmp(&da)
+        });
         let full_pose = show.full_canvas_pose();
         let mut drew_textured = false;
 
@@ -354,8 +361,47 @@ impl RenderState {
         let use_glow_shader = self.pipelines.glow_particle.is_some();
         let use_lantern_shader = self.pipelines.soft_lantern.is_some();
 
-        // 2.0 Subtle sky star-chart corner guide markers while assembling + completion shimmer sweep!
+        // 2.0 Subtle sky star-chart corner guide markers, active ground arcane star-ring, and completion shimmer!
         if use_glow_shader {
+            // Rotating theme-colored arcane star-ring around the active ground projector block!
+            if show.phase != crate::animation::ShowPhase::Dissolving {
+                let ring_n = 16usize;
+                let base_y = show.origin[1] - 0.88;
+                let spin = show.elapsed * 0.85;
+                let pulse = 0.82 + 0.18 * (show.elapsed * 2.6).sin();
+                let ring_r = 1.25_f32;
+                let a_ring = scale_a((pulse * 185.0).round() as u32);
+                if a_ring > 8 {
+                    for k in 0..ring_n {
+                        let ang = spin + (k as f32 / ring_n as f32) * std::f32::consts::TAU;
+                        let bob = (show.elapsed * 2.4 + k as f32 * 0.8).sin() * 0.06;
+                        let pt = [
+                            show.origin[0] + f64::from(ang.cos() * ring_r),
+                            base_y + f64::from(bob),
+                            show.origin[2] + f64::from(ang.sin() * ring_r),
+                        ];
+                        let is_star = k % 4 == 0;
+                        let rgb = if k % 2 == 0 {
+                            0xFF_F0B8
+                        } else {
+                            show.theme_rgb
+                        };
+                        let sz = if is_star { 0.14 } else { 0.085 };
+                        push_gl_billboard(
+                            &mut self.additive_particle_bytes,
+                            cam,
+                            pt,
+                            cam_right,
+                            cam_up,
+                            sz,
+                            sz,
+                            if is_star { UV_STAR } else { UV_ORB },
+                            (a_ring << 24) | rgb,
+                        );
+                    }
+                }
+            }
+
             for (pos, sz, argb) in show.guide_stars() {
                 let a8 = scale_a((argb >> 24) & 0xFF);
                 if a8 > 6 {
@@ -1014,11 +1060,16 @@ fn push_piece_quad_vertices(
         ]
     };
 
-    // 3D extruded translucent holographic crystal thickness behind floating/flying pieces!
+    // 3D extruded translucent holographic crystal thickness ALWAYS placed on the side FARTHER
+    // from the camera so 360° front & back viewing renders cleanly with zero back-face bleed!
     if pose.depth_thickness > 0.015 {
-        let nx = f64::from(pose.normal_axis[0] * pose.depth_thickness);
-        let ny = f64::from(pose.normal_axis[1] * pose.depth_thickness);
-        let nz = f64::from(pose.normal_axis[2] * pose.depth_thickness);
+        let dot_cam = (-cx as f32) * pose.normal_axis[0]
+            + (-cy as f32) * pose.normal_axis[1]
+            + (-cz as f32) * pose.normal_axis[2];
+        let back_sign = if dot_cam >= 0.0 { -1.0_f32 } else { 1.0_f32 };
+        let nx = f64::from(pose.normal_axis[0] * pose.depth_thickness * back_sign);
+        let ny = f64::from(pose.normal_axis[1] * pose.depth_thickness * back_sign);
+        let nz = f64::from(pose.normal_axis[2] * pose.depth_thickness * back_sign);
         let back_r = ((u16::from(rgb_gain) * 140) / 255) as u8;
         let back_g = ((u16::from(rgb_gain) * 125) / 255) as u8;
         let back_b = ((u16::from(rgb_gain) * 185) / 255) as u8;
@@ -1183,6 +1234,13 @@ fn camera_billboard_axes(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3]) {
     let right = normalize_or([-yaw.cos(), 0.0, -yaw.sin()], [1.0, 0.0, 0.0]);
     let up = normalize_or(cross(right, fwd), [0.0, 1.0, 0.0]);
     (right, up)
+}
+
+fn dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

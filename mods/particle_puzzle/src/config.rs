@@ -492,6 +492,27 @@ impl ProjectorStore {
         self.save(config_dir);
     }
 
+    pub fn remove(&mut self, dimension: &str, pos: [i32; 3], config_dir: &Path) -> bool {
+        let removed = self
+            .entries
+            .remove(&projector_key(dimension, pos))
+            .is_some();
+        let unbound = if self
+            .bound_projector
+            .as_ref()
+            .is_some_and(|(d, p)| d == dimension && *p == pos)
+        {
+            self.bound_projector = None;
+            true
+        } else {
+            false
+        };
+        if removed || unbound {
+            self.save(config_dir);
+        }
+        removed || unbound
+    }
+
     pub fn set_bound(&mut self, dimension: &str, pos: [i32; 3], config_dir: &Path) {
         self.bound_projector = Some((dimension.to_owned(), pos));
         self.save(config_dir);

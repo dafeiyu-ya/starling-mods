@@ -157,6 +157,7 @@ pub struct ActiveShow {
     pub brightness: BrightnessPreset,
     pub subtitle_style: SubtitleStyle,
     pub finale_style: FinaleStyle,
+    pub theme_rgb: u32,
     pub play_mode: PlayMode,
     pub fireworks: bool,
     pub auto_dissolve: bool,
@@ -199,6 +200,7 @@ impl ActiveShow {
         subtitle_track: SubtitleTrack,
         initial_music_clock: f32,
         texture_revision: u64,
+        show_seed: u64,
     ) -> Self {
         let origin = [
             f64::from(projector_pos[0]) + 0.5,
@@ -209,7 +211,7 @@ impl ActiveShow {
         let mut rng = 0x9E37_79B9_7F4A_7C15_u64
             ^ ((projector_pos[0] as u64).wrapping_mul(73_856_093))
             ^ ((projector_pos[2] as u64).wrapping_mul(19_349_663))
-            ^ (texture_revision.wrapping_mul(0x517C_C1B7_2722_0A95));
+            ^ (show_seed.wrapping_mul(0x517C_C1B7_2722_0A95));
 
         // Smart automatic + organic randomized sky placement right in front of the viewer!
         let yaw_jitter = (next_f32(&mut rng) - 0.5) * 26.0;
@@ -491,6 +493,7 @@ impl ActiveShow {
             brightness: cfg.brightness,
             subtitle_style: cfg.subtitle_style,
             finale_style: cfg.finale_style,
+            theme_rgb: cfg.theme_rgb,
             play_mode: cfg.play_mode,
             fireworks: cfg.fireworks,
             auto_dissolve: cfg.auto_dissolve,

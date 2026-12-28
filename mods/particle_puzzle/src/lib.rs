@@ -21,14 +21,16 @@ use animation::{ActiveShow, LiveParticle, ShowPhase};
 use audio::ActiveMusic;
 use config::{PlayMode, ProjectorConfig, ProjectorStore, projector_key};
 use mod_api::{
-    BlockPart, BuildCreativeModeTabContentsEvent, ClientHost, ClientReloadHost,
-    ClientResourcesReloadedEvent, ClientSetupContext, ClientSetupEvent, Command,
-    CommandArgumentValue, CreativeTabPlacement, CreativeTabVisibility, Hand, Hooks, Host, HostSide,
-    IPayloadContext, Identifier, InteractionResult, ItemKey, ItemPart, ItemStack, LevelWriteHost,
-    NeighborChangedEvent, PayloadId, RegisterClientCommandsEvent, RegisterRenderPipelinesEvent,
-    Registrar, RegistrationContext, RenderFramePreEvent, ScreenInitPostEvent,
-    ScreenRenderBackgroundEvent, SubmitCustomGeometryEvent, Text, ToClient, ToServer, UseItemEvent,
-    UseItemOnEvent, UseWithoutItemEvent,
+    BlockPart, BlockState, BuildCreativeModeTabContentsEvent, ClientHost,
+    ClientPlayerLoggingOutEvent, ClientReloadHost, ClientResourcesReloadedEvent,
+    ClientSetupContext, ClientSetupEvent, Command, CommandArgumentValue, CreativeTabPlacement,
+    CreativeTabVisibility, Hand, Hooks, Host, HostSide, IPayloadContext, Identifier,
+    InteractionResult, ItemKey, ItemPart, ItemStack, LevelHost, LevelWriteHost,
+    NeighborChangedEvent, PayloadId, PlayerDestroyedBlockEvent, RegisterClientCommandsEvent,
+    RegisterRenderPipelinesEvent, Registrar, RegistrationContext, RemoveBlockEvent,
+    RenderFramePreEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent,
+    SubmitCustomGeometryEvent, Text, ToClient, ToServer, UseItemEvent, UseItemOnEvent,
+    UseWithoutItemEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -44,14 +46,16 @@ static WAND_ITEM_KEY: OnceLock<ItemKey> = OnceLock::new();
 const ACTION_PLAY: u8 = 1;
 const ACTION_DISSOLVE: u8 = 2;
 const ACTION_STOP: u8 = 3;
+const ACTION_NEXT_SLIDE: u8 = 4;
 
-/// Bidirectional typed network payload so multiplayer teammates watch the exact same sky show!
+/// Bidirectional typed network payload so multiplayer teammates watch the EXACT same 3D show!
 #[derive(Clone, Debug, mod_api::Wire)]
 pub struct ShowSyncPacket {
     pub action: u8,
     pub dimension: String,
     pub pos: [i32; 3],
     pub yaw_deg: f32,
+    pub seed: u64,
     pub config_json: String,
 }
 
@@ -70,6 +74,7 @@ struct SlideshowState {
     pos: [i32; 3],
     base_cfg: ProjectorConfig,
     yaw_deg: f32,
+    seed: u64,
     playlist: Vec<String>,
     index: usize,
 }
@@ -88,9 +93,11 @@ pub(crate) struct SharedState {
     pub last_dimension: String,
     redstone_powered: HashMap<String, bool>,
     pending_triggers: VecDeque<RedstoneTrigger>,
+    pending_removals: VecDeque<(String, [i32; 3])>,
     pending_net: VecDeque<ShowSyncPacket>,
     pub pending_reopen: bool,
     texture_revision: u64,
+    show_seed_counter: u64,
 }
 
 impl Default for SharedState {
@@ -109,14 +116,27 @@ impl Default for SharedState {
             last_dimension: "minecraft:overworld".to_owned(),
             redstone_powered: HashMap::new(),
             pending_triggers: VecDeque::new(),
+            pending_removals: VecDeque::new(),
             pending_net: VecDeque::new(),
             pending_reopen: false,
             texture_revision: 0,
+            show_seed_counter: 0,
         }
     }
 }
 
 impl SharedState {
+    fn next_show_seed(&mut self, pos: [i32; 3]) -> u64 {
+        self.show_seed_counter = self.show_seed_counter.wrapping_add(1).max(1);
+        let time_mix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        self.show_seed_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ time_mix
+            ^ ((pos[0] as u64) << 16)
+            ^ (pos[2] as u64)
+    }
     fn ensure_store_loaded(&mut self, config_dir: &Path) {
         if self.config_dir.is_none() {
             self.store = ProjectorStore::load(config_dir);
@@ -161,6 +181,7 @@ impl SharedState {
         yaw_deg: f32,
         keep_music: bool,
         music_clock: f32,
+        show_seed: u64,
     ) -> Result<
         (
             String,
@@ -178,8 +199,6 @@ impl SharedState {
         self.ensure_store_loaded(config_dir);
         let resolved = config::resolve_image_path(config_dir, &cfg.image_name);
         if !cfg.image_name.is_empty() && resolved.is_none() {
-            // In multiplayer, a teammate may not have this exact custom image file locally;
-            // gracefully fall back to the built-in art rather than failing silently!
             log::warn!(
                 "particle_puzzle: image '{}' not found locally, using built-in art",
                 cfg.image_name
@@ -192,13 +211,14 @@ impl SharedState {
             stored_cfg.theme_rgb = theme_rgb;
             self.store.set(dimension, pos, stored_cfg, config_dir);
         }
+        let mut live_cfg = cfg.clone();
+        live_cfg.theme_rgb = theme_rgb;
+
         self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
         let rev = self.texture_revision;
         let aspect = (src_w as f32 / src_h.max(1) as f32).clamp(0.35, 3.0);
-        let grid_seed =
-            rev.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((pos[0] as u64) << 16) ^ (pos[2] as u64);
-        let (cols, rows) = animation::pick_random_grid(aspect, grid_seed);
-        let baked = jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cols, rows, cfg.glow_border);
+        let (cols, rows) = animation::pick_random_grid(aspect, show_seed);
+        let baked = jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cols, rows, live_cfg.glow_border);
         let atlas_w = baked.atlas_w;
         let atlas_h = baked.atlas_h;
         let atlas_rgba = baked.atlas_rgba.clone();
@@ -208,20 +228,21 @@ impl SharedState {
 
         let subtitle_track = subtitles::SubtitleTrack::load(
             config_dir,
-            &cfg.custom_text,
-            &cfg.image_name,
-            &cfg.music_key,
+            &live_cfg.custom_text,
+            &live_cfg.image_name,
+            &live_cfg.music_key,
         );
 
         let mut show = ActiveShow::start(
             dimension.to_owned(),
             pos,
-            cfg,
+            &live_cfg,
             yaw_deg,
             baked,
             subtitle_track,
             music_clock,
             rev,
+            show_seed,
         );
         if keep_music && let Some(prev) = self.active_show.take() {
             let carry: Vec<LiveParticle> = prev.particles;
@@ -347,7 +368,10 @@ pub(crate) fn request_trigger_show(
     pos: [i32; 3],
     cfg: &ProjectorConfig,
 ) -> Result<String, String> {
-    let yaw = SHARED.lock().map(|s| s.last_camera_yaw).unwrap_or(0.0);
+    let (yaw, seed) = SHARED
+        .lock()
+        .map(|mut s| (s.last_camera_yaw, s.next_show_seed(pos)))
+        .unwrap_or((0.0, 1));
     if let Some(to_server) = NET_TO_SERVER.get()
         && let Ok(config_json) = serde_json::to_string(cfg)
     {
@@ -356,13 +380,35 @@ pub(crate) fn request_trigger_show(
             dimension: dimension.to_owned(),
             pos,
             yaw_deg: yaw,
+            seed,
             config_json,
         };
         if to_server.send(host, &pkt).is_ok() {
             return Ok("§e[粒子拼图]§r 已发送投影指令，正在同步夜空演出…".to_owned());
         }
     }
-    trigger_show_local(host, dimension, pos, cfg, yaw, false, 0.0, true)
+    trigger_show_local(host, dimension, pos, cfg, yaw, seed, false, 0.0, true)
+}
+
+pub(crate) fn request_next_slide(host: &mut dyn ClientHost) {
+    if let Some(to_server) = NET_TO_SERVER.get() {
+        let pkt = ShowSyncPacket {
+            action: ACTION_NEXT_SLIDE,
+            dimension: String::new(),
+            pos: [0; 3],
+            yaw_deg: 0.0,
+            seed: 0,
+            config_json: String::new(),
+        };
+        if to_server.send(host, &pkt).is_ok() {
+            return;
+        }
+    }
+    if let Ok(mut sh) = SHARED.lock()
+        && let Some(show) = &mut sh.active_show
+    {
+        show.trigger_slideshow_handoff();
+    }
 }
 
 pub(crate) fn request_dissolve_show(host: &mut dyn ClientHost) {
@@ -372,6 +418,7 @@ pub(crate) fn request_dissolve_show(host: &mut dyn ClientHost) {
             dimension: String::new(),
             pos: [0; 3],
             yaw_deg: 0.0,
+            seed: 0,
             config_json: String::new(),
         };
         if to_server.send(host, &pkt).is_ok() {
@@ -393,6 +440,7 @@ pub(crate) fn request_stop_show(host: &mut dyn ClientHost) {
             dimension: String::new(),
             pos: [0; 3],
             yaw_deg: 0.0,
+            seed: 0,
             config_json: String::new(),
         };
         if to_server.send(host, &pkt).is_ok() {
@@ -409,6 +457,7 @@ fn trigger_show_local(
     pos: [i32; 3],
     cfg: &ProjectorConfig,
     yaw_deg: f32,
+    show_seed: u64,
     keep_music: bool,
     music_clock: f32,
     init_slideshow: bool,
@@ -440,6 +489,7 @@ fn trigger_show_local(
                 pos,
                 base_cfg: cfg.clone(),
                 yaw_deg,
+                seed: show_seed,
                 playlist,
                 index: start_idx,
             });
@@ -462,6 +512,7 @@ fn trigger_show_local(
             yaw_deg,
             keep_music,
             music_clock,
+            show_seed,
         )?
     };
     if let Some(music) = old_music {
@@ -587,6 +638,20 @@ impl BlockPart for ProjectorBlockPart {
         Some(InteractionResult::Success)
     }
 
+    fn remove_block(
+        &self,
+        _level: &dyn LevelHost,
+        event: &mut RemoveBlockEvent,
+    ) -> Option<BlockState> {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let dim = event.dimension.key().id().to_owned();
+        if let Ok(mut sh) = SHARED.lock() {
+            sh.redstone_powered.remove(&projector_key(&dim, pos));
+            sh.pending_removals.push_back((dim, pos));
+        }
+        None
+    }
+
     fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) {
         let pos = [event.pos.x, event.pos.y, event.pos.z];
         let powered = level.has_neighbor_signal(pos).unwrap_or(false);
@@ -646,7 +711,6 @@ impl ItemPart for ShowWandItemPart {
                     ShowPhase::Completed
                         if show.play_mode == PlayMode::Slideshow && has_multi_slide =>
                     {
-                        show.trigger_slideshow_handoff();
                         WandAction::NextSlide
                     }
                     ShowPhase::Assembling | ShowPhase::Completed => WandAction::Dissolve,
@@ -685,6 +749,7 @@ impl ItemPart for ShowWandItemPart {
                 }
             }
             WandAction::NextSlide => {
+                request_next_slide(client);
                 let _ = client.chat_line(Text::literal(
                     "§e[星辰指挥棒]§r 正在丝滑切入下一张相册图片…",
                 ));
@@ -836,8 +901,44 @@ impl Hooks for ParticlePuzzleMod {
             );
     }
 
+    fn client_player_logging_out(
+        &self,
+        host: &mut dyn ClientHost,
+        _event: &mut ClientPlayerLoggingOutEvent,
+    ) {
+        stop_show_and_music_unlocked(host);
+    }
+
+    fn player_destroyed_block(&self, host: HostSide<'_>, event: &mut PlayerDestroyedBlockEvent) {
+        if let HostSide::Client(client) = host {
+            let is_projector = client
+                .block_state_string(event.state)
+                .is_some_and(|s| s.starts_with(PROJECTOR_BLOCK_ID));
+            if is_projector {
+                let dir = client.config_dir().to_path_buf();
+                if let Ok(mut sh) = SHARED.lock() {
+                    sh.ensure_store_loaded(&dir);
+                    let dim = sh.last_dimension.clone();
+                    sh.redstone_powered.remove(&projector_key(&dim, event.pos));
+                    sh.store.remove(&dim, event.pos, &dir);
+                }
+            }
+        }
+    }
+
     fn render_frame_pre(&self, host: &mut dyn ClientHost, event: &mut RenderFramePreEvent) {
         let dir = host.config_dir().to_path_buf();
+
+        // 0. Drain removed projector blocks so ghost idle particles vanish immediately!
+        if let Ok(mut guard) = SHARED.lock() {
+            let sh = &mut *guard;
+            if !sh.pending_removals.is_empty() {
+                sh.ensure_store_loaded(&dir);
+                while let Some((dim, pos)) = sh.pending_removals.pop_front() {
+                    sh.store.remove(&dim, pos, &dir);
+                }
+            }
+        }
 
         // 1. Live thumbnail preview refresh
         if host.mod_screen() == Some(MOD_ID) {
@@ -894,6 +995,7 @@ impl Hooks for ParticlePuzzleMod {
                         pkt.pos,
                         &cfg,
                         pkt.yaw_deg,
+                        pkt.seed,
                         false,
                         0.0,
                         true,
@@ -904,6 +1006,13 @@ impl Hooks for ParticlePuzzleMod {
                         Err(err) => {
                             let _ = host.chat_line(Text::literal(format!("§c[粒子拼图] {err}")));
                         }
+                    }
+                }
+                ACTION_NEXT_SLIDE => {
+                    if let Ok(mut sh) = SHARED.lock()
+                        && let Some(show) = &mut sh.active_show
+                    {
+                        show.trigger_slideshow_handoff();
                     }
                 }
                 ACTION_DISSOLVE => {
@@ -937,6 +1046,7 @@ impl Hooks for ParticlePuzzleMod {
                         if let Some(ss) = &mut sh.slideshow {
                             if ss.playlist.len() > 1 {
                                 ss.index = (ss.index + 1) % ss.playlist.len();
+                                ss.seed = ss.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
                                 let mut next_cfg = ss.base_cfg.clone();
                                 next_cfg.image_name = ss.playlist[ss.index].clone();
                                 slide_req = Some((
@@ -944,6 +1054,7 @@ impl Hooks for ParticlePuzzleMod {
                                     ss.pos,
                                     next_cfg,
                                     ss.yaw_deg,
+                                    ss.seed,
                                     clock,
                                 ));
                             } else {
@@ -984,9 +1095,10 @@ impl Hooks for ParticlePuzzleMod {
         if let Some(music) = finished_music {
             music.stop(host);
         }
-        if let Some((dim, pos, next_cfg, yaw, clock)) = next_slide {
-            // Keep background music playing continuously across slideshow photos!
-            if let Ok(msg) = trigger_show_local(host, &dim, pos, &next_cfg, yaw, true, clock, false)
+        if let Some((dim, pos, next_cfg, yaw, seed, clock)) = next_slide {
+            // Keep background music playing continuously across slideshow photos with synced seed!
+            if let Ok(msg) =
+                trigger_show_local(host, &dim, pos, &next_cfg, yaw, seed, true, clock, false)
             {
                 let _ = host.chat_line(Text::literal(msg));
             }

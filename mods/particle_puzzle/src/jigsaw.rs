@@ -138,10 +138,14 @@ pub fn extract_theme_rgb(rgba: &[u8]) -> u32 {
     ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | (b.round() as u32)
 }
 
-/// Load a player image from disk, or generate the built-in starry crowned fox art.
+/// Load a player image from disk (fast-downscaling huge >1024px camera photos to prevent
+/// mobile OOM & slideshow stutter), or generate the built-in starry crowned fox art.
 pub fn load_source_rgba(path: Option<&Path>) -> Result<(u32, u32, Vec<u8>), String> {
     if let Some(p) = path {
-        let img = image::open(p).map_err(|e| format!("无法读取图片 {}: {e}", p.display()))?;
+        let mut img = image::open(p).map_err(|e| format!("无法读取图片 {}: {e}", p.display()))?;
+        if img.width() > 1024 || img.height() > 1024 {
+            img = img.resize(1024, 1024, image::imageops::FilterType::Triangle);
+        }
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {
@@ -676,6 +680,7 @@ mod tests {
             baked,
             crate::subtitles::SubtitleTrack::default(),
             0.0,
+            1,
             1,
         );
         // Step through launching -> sub-clusters -> grand merge -> completed
