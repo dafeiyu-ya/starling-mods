@@ -1,5 +1,6 @@
 {
   "block.particle_puzzle.puzzle_projector": "Particle Puzzle Projector",
   "item.particle_puzzle.puzzle_projector": "Particle Puzzle Projector",
+  "itemGroup.particle_puzzle.particle_puzzle": "Particle Puzzle",
   "particle_puzzle.screen.title": "Particle Puzzle Projector Settings"
 }

@@ -1,8 +1,13 @@
-//! Glowing night-sky subtitle & LRC synchronized lyric engine (`v0.5.0`):
+//! Glowing night-sky subtitle & LRC synchronized lyric engine (`v0.5.3`):
 //! Priority order:
-//! 1. In-UI `custom_text` typed directly by the player (supports multi-line rotation via `|` or `｜`)
+//! 1. In-UI pasted / `/puzzle text` custom text (multi-line rotation via `|` or `｜`)
 //! 2. Matching `.lrc` timestamped lyrics or `.txt` captions in `Starling/puzzles/` or `music/`
-//! 3. Clean empty track (no forced hardcoded text when player leaves it blank!)
+//! 3. Clean empty track (no forced hardcoded text when blank)
+//!
+//! Reveal choreography:
+//! - `.lrc` song lyrics follow exact `[mm:ss.xx]` timestamps synced to the music clock.
+//! - Custom text & plain `.txt` wait until the sky puzzle is nearly formed (~78% assembled),
+//!   then glide smoothly upward while unveiling gracefully character-by-character!
 
 use crate::config::{music_directories, puzzle_directories};
 use std::path::{Path, PathBuf};
@@ -17,13 +22,15 @@ pub struct SubtitleCue {
 #[derive(Clone, Debug, Default)]
 pub struct SubtitleTrack {
     cues: Vec<SubtitleCue>,
-    /// True when built from multi-line custom text that should loop smoothly during long showcases.
+    /// True for timestamped `.lrc` song lyrics (synced to `music_clock` from the start).
+    /// False for custom text / plain `.txt` (waits until puzzle climax & unveils character-by-character).
+    pub is_lrc: bool,
+    /// Loop period when multi-line custom text or `.txt` should rotate smoothly during showcase.
     loop_duration: Option<f32>,
 }
 
 impl SubtitleTrack {
     /// Load subtitle cues from explicit `custom_text` first, then matching `.lrc`/`.txt` files.
-    /// Returns an empty track (no forced hardcoded text) when neither is set.
     pub fn load(config_dir: &Path, custom_text: &str, image_name: &str, music_key: &str) -> Self {
         let custom = parse_custom_text(custom_text);
         if !custom.cues.is_empty() {
@@ -52,24 +59,48 @@ impl SubtitleTrack {
         parse_custom_text(custom_text)
     }
 
-    /// Return the active `(line, fade_alpha)` at `elapsed` seconds.
-    pub fn active_at(&self, elapsed: f32) -> Option<(&str, f32)> {
-        if self.cues.is_empty() {
+    /// Return `(visible_text, alpha, rise_01)` at `clock` seconds.
+    /// - For custom text & `.txt`, `clock` is measured relative to the reveal start moment (when
+    ///   the puzzle reaches ~78% completion or right after live `/puzzle text`), and each line
+    ///   unveils smoothly character-by-character while gliding gently upward!
+    pub fn active_revealed(&self, clock: f32) -> Option<(String, f32, f32)> {
+        if self.cues.is_empty() || clock < 0.0 {
             return None;
         }
         let t = match self.loop_duration {
-            Some(period) if period > 0.1 && elapsed >= 0.4 => 0.4 + ((elapsed - 0.4) % period),
-            _ => elapsed,
+            Some(period) if period > 0.1 => clock % period,
+            _ => clock,
         };
         let cue = self
             .cues
             .iter()
             .rev()
             .find(|c| t >= c.start_sec && t <= c.end_sec)?;
-        let fade_in = ((t - cue.start_sec) / 0.45).clamp(0.0, 1.0);
+
+        let local_t = (t - cue.start_sec).max(0.0);
+        let fade_in = (local_t / 0.50).clamp(0.0, 1.0);
         let fade_out = ((cue.end_sec - t) / 0.45).clamp(0.0, 1.0);
         let alpha = fade_in.min(fade_out);
-        (alpha > 0.02).then_some((cue.text.as_str(), alpha))
+        if alpha <= 0.02 {
+            return None;
+        }
+
+        // Smooth upward glide over the first 0.65s
+        let rise_raw = (local_t / 0.65).clamp(0.0, 1.0);
+        let rise = 1.0 - (1.0 - rise_raw).powi(3);
+
+        // Character-by-character glowing reveal for custom/txt captions (capped at ~1.7s total)
+        let visible = if self.is_lrc {
+            cue.text.clone()
+        } else {
+            let total_chars = cue.text.chars().count().max(1);
+            let reveal_dur = (total_chars as f32 * 0.13).clamp(0.55, 1.75);
+            let frac = (local_t / reveal_dur).clamp(0.0, 1.0);
+            let count = ((total_chars as f32 * frac).ceil() as usize).clamp(1, total_chars);
+            cue.text.chars().take(count).collect()
+        };
+
+        Some((visible, alpha, rise))
     }
 }
 
@@ -86,15 +117,16 @@ fn parse_custom_text(raw: &str) -> SubtitleTrack {
     if lines.len() == 1 {
         return SubtitleTrack {
             cues: vec![SubtitleCue {
-                start_sec: 0.4,
+                start_sec: 0.0,
                 end_sec: 86_400.0,
                 text: lines[0].clone(),
             }],
+            is_lrc: false,
             loop_duration: None,
         };
     }
     let mut cues = Vec::with_capacity(lines.len());
-    let mut t = 0.4_f32;
+    let mut t = 0.0_f32;
     for text in lines {
         let dur = 4.2_f32;
         cues.push(SubtitleCue {
@@ -106,7 +138,8 @@ fn parse_custom_text(raw: &str) -> SubtitleTrack {
     }
     SubtitleTrack {
         cues,
-        loop_duration: Some((t - 0.4).max(1.0)),
+        is_lrc: false,
+        loop_duration: Some(t.max(1.0)),
     }
 }
 
@@ -178,6 +211,7 @@ fn parse_lrc(content: &str) -> SubtitleTrack {
     }
     SubtitleTrack {
         cues,
+        is_lrc: true,
         loop_duration: None,
     }
 }
@@ -206,15 +240,16 @@ fn parse_plain_txt(content: &str) -> SubtitleTrack {
     if lines.len() == 1 {
         return SubtitleTrack {
             cues: vec![SubtitleCue {
-                start_sec: 0.5,
+                start_sec: 0.0,
                 end_sec: 86_400.0,
                 text: lines[0].clone(),
             }],
+            is_lrc: false,
             loop_duration: None,
         };
     }
     let mut cues = Vec::with_capacity(lines.len());
-    let mut t = 0.6_f32;
+    let mut t = 0.0_f32;
     for text in lines {
         let dur = 4.0_f32;
         cues.push(SubtitleCue {
@@ -226,6 +261,7 @@ fn parse_plain_txt(content: &str) -> SubtitleTrack {
     }
     SubtitleTrack {
         cues,
-        loop_duration: Some((t - 0.6).max(1.0)),
+        is_lrc: false,
+        loop_duration: Some(t.max(1.0)),
     }
 }

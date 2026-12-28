@@ -159,6 +159,9 @@ pub struct ActiveShow {
     pub sound_effects: bool,
     pub subtitles_enabled: bool,
     pub subtitle_track: SubtitleTrack,
+    /// Elapsed moment when non-LRC subtitles begin their character-by-character reveal
+    /// (defaults to ~78% of `completed_at`, or immediately when edited live!).
+    pub subtitle_reveal_at: f32,
     pub music_clock: f32,
     pub phase: ShowPhase,
     pub elapsed: f32,
@@ -237,7 +240,12 @@ impl ActiveShow {
         let cell_w = total_w / f32::from(puzzle.cols);
         let cell_h = total_h / f32::from(puzzle.rows);
         let n = puzzle.pieces.len().max(1);
-        let total_dur = cfg.duration.assembly_seconds();
+        // Snappy, rhythmic pace in Slideshow mode (~14.5s) vs full showcase pace in Single mode!
+        let total_dur = if cfg.play_mode == PlayMode::Slideshow {
+            (cfg.duration.assembly_seconds() * 0.62).clamp(11.0, 15.5)
+        } else {
+            cfg.duration.assembly_seconds()
+        };
 
         // True scattered / staggered random piece order (Fisher-Yates shuffle) so pieces appear
         // across different corners & slots with dramatic starry interlocking holes in between —
@@ -453,6 +461,7 @@ impl ActiveShow {
             sound_effects: cfg.sound_effects,
             subtitles_enabled: cfg.subtitles,
             subtitle_track,
+            subtitle_reveal_at: (max_end * 0.78).max(1.8),
             music_clock: initial_music_clock,
             phase: ShowPhase::Assembling,
             elapsed: 0.0,
@@ -481,11 +490,25 @@ impl ActiveShow {
         show
     }
 
-    pub fn active_subtitle(&self) -> Option<(&str, f32)> {
+    /// Update subtitle live (from paste button or `/puzzle text`) and start revealing smoothly right away!
+    pub fn set_live_subtitle(&mut self, track: SubtitleTrack) {
+        self.subtitle_track = track;
+        if self.phase == ShowPhase::Completed || self.elapsed >= self.subtitle_reveal_at {
+            self.subtitle_reveal_at = self.elapsed;
+        }
+    }
+
+    /// Returns `(visible_text, alpha, rise_01)` when subtitle should be drawn.
+    pub fn active_subtitle(&self) -> Option<(String, f32, f32)> {
         if !self.subtitles_enabled || self.phase == ShowPhase::Dissolving {
             return None;
         }
-        self.subtitle_track.active_at(self.music_clock)
+        if self.subtitle_track.is_lrc {
+            self.subtitle_track.active_revealed(self.music_clock)
+        } else {
+            let local_clock = self.elapsed - self.subtitle_reveal_at;
+            self.subtitle_track.active_revealed(local_clock)
+        }
     }
 
     pub fn seamless_blend(&self) -> f32 {
@@ -648,10 +671,11 @@ impl ActiveShow {
             }
         }
 
+        // Snappy 3.2s hold in Slideshow mode before launching the next photo!
         if self.play_mode == PlayMode::Slideshow
             && self.phase == ShowPhase::Completed
             && !self.slideshow_dispatched
-            && self.elapsed >= self.completed_at + 8.5
+            && self.elapsed >= self.completed_at + 3.2
         {
             self.slideshow_dispatched = true;
             advance_slideshow = true;

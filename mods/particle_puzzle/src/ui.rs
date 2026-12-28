@@ -322,12 +322,13 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 let img = sh.editing.config.image_name.clone();
                 let mus = sh.editing.config.music_key.clone();
                 if let Some(show) = &mut sh.active_show {
-                    show.subtitle_track = crate::subtitles::SubtitleTrack::load(
+                    let track = crate::subtitles::SubtitleTrack::load(
                         host.config_dir(),
                         &clean,
                         &img,
                         &mus,
                     );
+                    show.set_live_subtitle(track);
                 }
                 let preview: String = clean.chars().take(18).collect();
                 sh.editing.status_line = format!("已粘贴夜空字幕：{preview}");
@@ -346,8 +347,9 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 let img = sh.editing.config.image_name.clone();
                 let mus = sh.editing.config.music_key.clone();
                 if let Some(show) = &mut sh.active_show {
-                    show.subtitle_track =
+                    let track =
                         crate::subtitles::SubtitleTrack::load(host.config_dir(), "", &img, &mus);
+                    show.set_live_subtitle(track);
                 }
                 sh.editing.status_line = "已清空自定义字幕（有同名歌词文件时自动读取）".to_owned();
             }

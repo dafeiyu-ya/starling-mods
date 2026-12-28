@@ -15,7 +15,7 @@
 
 | 模组名称 | 目录 | 模组 ID | 最新版本 | 运行端 | 核心简介 |
 | --- | --- | --- | --- | --- | --- |
-| **[粒子拼图投影仪](mods/particle_puzzle/README.md)** | [`mods/particle_puzzle/`](mods/particle_puzzle/) | `particle_puzzle` | `0.5.2` | 双端原生 | 3D 星盘投影仪方块：随机 1～3 发多彩烟花齐射、真正错位随机镂空拼合、高密 GLSL 柔光粒子汇聚晶化、光影自动防过曝、剪贴板/指令自定义发光 3D 字幕与 4 款字色、自定义图片相册连播、OGG/WAV 音乐试听、星尘/烟花双谢幕、按钮/红石触发与联机同步 |
+| **[粒子拼图投影仪](mods/particle_puzzle/README.md)** | [`mods/particle_puzzle/`](mods/particle_puzzle/) | `particle_puzzle` | `0.5.3` | 双端原生 | 3D 星盘投影仪方块（创造物品栏直接拿取）：随机 1～3 发多彩烟花齐射、真正错位随机镂空拼合、高密 GLSL 柔光粒子汇聚晶化、光影自动防过曝、配合拼图完成逐字流光浮现的自定义 3D 字幕、快节奏相册连播、OGG/WAV 音乐试听、星尘/烟花双谢幕与联机同步 |
 
 ---
 

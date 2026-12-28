@@ -653,14 +653,15 @@ impl RenderState {
             let _ = draw.quads(&self.fallback_quads);
         }
 
-        // 3. Glowing 3D floating sky subtitle / custom text / LRC lyric (auto-scaled to canvas width!)
-        if let Some((line, alpha)) = show.active_subtitle() {
-            let text = Text::literal(line);
+        // 3. Glowing 3D floating sky subtitle (character-by-character reveal + smooth upward glide!)
+        if let Some((line, alpha, rise)) = show.active_subtitle() {
+            let text = Text::literal(&line);
             let width_px = draw.text_width(&text).max(1.0);
             let total_w = show.cell_w * f32::from(show.puzzle.cols);
             let total_h = show.cell_h * f32::from(show.puzzle.rows);
             let breath = show.canvas_breath_offset();
-            let sub_offset_down = total_h * 0.5 + (total_h * 0.14).clamp(1.2, 2.8);
+            let glide_down = (1.0 - rise) * 0.65;
+            let sub_offset_down = total_h * 0.5 + (total_h * 0.14).clamp(1.2, 2.8) + glide_down;
             let origin = [
                 show.canvas_center[0] - f64::from(show.up_axis[0] * sub_offset_down),
                 show.canvas_center[1] - f64::from(show.up_axis[1] * sub_offset_down)

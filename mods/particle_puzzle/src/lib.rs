@@ -21,12 +21,14 @@ use animation::ActiveShow;
 use audio::ActiveMusic;
 use config::{PlayMode, ProjectorConfig, ProjectorStore, projector_key};
 use mod_api::{
-    BlockPart, ClientHost, ClientReloadHost, ClientResourcesReloadedEvent, ClientSetupContext,
-    ClientSetupEvent, Command, CommandArgumentValue, Hooks, HostSide, IPayloadContext,
-    InteractionResult, LevelWriteHost, NeighborChangedEvent, PayloadId,
-    RegisterClientCommandsEvent, RegisterRenderPipelinesEvent, Registrar, RegistrationContext,
-    RenderFramePreEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent,
-    SubmitCustomGeometryEvent, Text, ToClient, ToServer, UseWithoutItemEvent,
+    BlockPart, BuildCreativeModeTabContentsEvent, ClientHost, ClientReloadHost,
+    ClientResourcesReloadedEvent, ClientSetupContext, ClientSetupEvent, Command,
+    CommandArgumentValue, CreativeTabPlacement, CreativeTabVisibility, Hooks, Host, HostSide,
+    IPayloadContext, Identifier, InteractionResult, ItemStack, LevelWriteHost,
+    NeighborChangedEvent, PayloadId, RegisterClientCommandsEvent, RegisterRenderPipelinesEvent,
+    Registrar, RegistrationContext, RenderFramePreEvent, ScreenInitPostEvent,
+    ScreenRenderBackgroundEvent, SubmitCustomGeometryEvent, Text, ToClient, ToServer,
+    UseWithoutItemEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -587,6 +589,30 @@ impl Hooks for ParticlePuzzleMod {
         let _ = NET_TO_CLIENT.set(to_client);
     }
 
+    fn build_creative_mode_tab_contents(
+        &self,
+        host: HostSide<'_>,
+        event: &mut BuildCreativeModeTabContentsEvent<'_>,
+    ) {
+        if event.tab != "minecraft:functional_blocks" && event.tab != "minecraft:redstone_blocks" {
+            return;
+        }
+        let base_host: &dyn Host = match host {
+            HostSide::Client(c) => c,
+            HostSide::Server(s) => s,
+        };
+        if let Ok(id) = Identifier::parse(PROJECTOR_BLOCK_ID)
+            && let Some(key) = base_host.item_key(&id)
+            && let Ok(stack) = ItemStack::new(key, 1)
+        {
+            let _ = event.output.insert(
+                CreativeTabPlacement::Last,
+                stack,
+                CreativeTabVisibility::Both,
+            );
+        }
+    }
+
     fn register_render_pipelines(
         &self,
         _context: &RegistrationContext,
@@ -940,11 +966,12 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
                 let img = sh.editing.config.image_name.clone();
                 let mus = sh.editing.config.music_key.clone();
                 if let Some(show) = &mut sh.active_show {
-                    show.subtitle_track = if new_text.trim().is_empty() {
+                    let track = if new_text.trim().is_empty() {
                         subtitles::SubtitleTrack::load(&dir, "", &img, &mus)
                     } else {
                         subtitles::SubtitleTrack::from_custom_text(&new_text)
                     };
+                    show.set_live_subtitle(track);
                 }
             }
             if new_text.trim().is_empty() {
