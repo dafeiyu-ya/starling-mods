@@ -696,52 +696,61 @@ impl Hooks for ParticlePuzzleMod {
         }
 
         // 5. Advance active show, handle slideshow auto-advance, play cues & check re-uploads.
-        let (cues, finished_music, next_slide, need_pipelines, pending_upload) = if let Ok(mut sh) =
-            SHARED.lock()
-        {
-            let mut frame_cues = Vec::new();
-            let mut ended_music = None;
-            let mut slide_req = None;
-            if let Some(show) = &mut sh.active_show {
-                let out = show.tick(event.elapsed.as_secs_f32());
-                frame_cues = out.cues;
-                if out.advance_slideshow {
-                    let clock = show.music_clock;
-                    if let Some(ss) = &mut sh.slideshow {
-                        if ss.playlist.len() > 1 {
-                            ss.index = (ss.index + 1) % ss.playlist.len();
-                            let mut next_cfg = ss.base_cfg.clone();
-                            next_cfg.image_name = ss.playlist[ss.index].clone();
-                            slide_req =
-                                Some((ss.dimension.clone(), ss.pos, next_cfg, ss.yaw_deg, clock));
-                        } else {
-                            show.begin_dissolve();
+        let (cues, finished_music, next_slide, need_pipelines, pending_upload) =
+            if let Ok(mut guard) = SHARED.lock() {
+                let sh = &mut *guard;
+                let mut frame_cues = Vec::new();
+                let mut ended_music = None;
+                let mut slide_req = None;
+                let mut clear_show = false;
+                if let Some(show) = &mut sh.active_show {
+                    let out = show.tick(event.elapsed.as_secs_f32());
+                    frame_cues = out.cues;
+                    if out.advance_slideshow {
+                        let clock = show.music_clock;
+                        if let Some(ss) = &mut sh.slideshow {
+                            if ss.playlist.len() > 1 {
+                                ss.index = (ss.index + 1) % ss.playlist.len();
+                                let mut next_cfg = ss.base_cfg.clone();
+                                next_cfg.image_name = ss.playlist[ss.index].clone();
+                                slide_req = Some((
+                                    ss.dimension.clone(),
+                                    ss.pos,
+                                    next_cfg,
+                                    ss.yaw_deg,
+                                    clock,
+                                ));
+                            } else {
+                                show.begin_dissolve();
+                            }
                         }
                     }
+                    if !out.alive {
+                        clear_show = true;
+                    }
                 }
-                if !out.alive {
+                if clear_show {
                     sh.active_show = None;
                     ended_music = sh.active_music.take();
                 }
-            }
-            let need_pipe = sh.active_show.is_some() && sh.render.pipelines.is_empty();
-            let upload = sh.active_show.as_ref().and_then(|show| {
-                sh.render.needs_upload(show.texture_revision).then(|| {
-                    (
-                        show.texture_revision,
-                        show.puzzle.atlas_w,
-                        show.puzzle.atlas_h,
-                        show.puzzle.atlas_rgba.clone(),
-                        show.puzzle.full_w,
-                        show.puzzle.full_h,
-                        show.puzzle.full_rgba.clone(),
-                    )
-                })
-            });
-            (frame_cues, ended_music, slide_req, need_pipe, upload)
-        } else {
-            (Vec::new(), None, None, false, None)
-        };
+                let need_pipe = sh.active_show.is_some() && sh.render.pipelines.is_empty();
+                let upload = sh.active_show.as_ref().and_then(|show| {
+                    sh.render.needs_upload(show.texture_revision).then(|| {
+                        (
+                            show.texture_revision,
+                            show.puzzle.atlas_w,
+                            show.puzzle.atlas_h,
+                            show.puzzle.atlas_rgba.clone(),
+                            show.puzzle.full_w,
+                            show.puzzle.full_h,
+                            show.puzzle.full_rgba.clone(),
+                        )
+                    })
+                });
+                (frame_cues, ended_music, slide_req, need_pipe, upload)
+            } else {
+                (Vec::new(), None, None, false, None)
+            };
 
         for cue in cues {
             audio::play_cue(host, cue);

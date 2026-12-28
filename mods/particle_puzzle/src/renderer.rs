@@ -406,7 +406,7 @@ impl RenderState {
                     // Slender weeping-willow firework ray with twinkling tail spark!
                     let fade = (1.0 - life_t * life_t).clamp(0.0, 1.0);
                     let twinkle = if life_t > 0.62 {
-                        (((p.age * 28.0).sin() * 0.5 + 0.5) * 0.75 + 0.25)
+                        ((p.age * 28.0).sin() * 0.5 + 0.5) * 0.75 + 0.25
                     } else {
                         1.0
                     };

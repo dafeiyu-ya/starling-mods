@@ -384,7 +384,7 @@ fn decode_wav(path: &Path) -> Result<(u8, u32, Vec<i16>), String> {
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect(),
-        8 => data.iter().map(|&b| ((i16::from(b) - 128) << 8)).collect(),
+        8 => data.iter().map(|&b| (i16::from(b) - 128) << 8).collect(),
         _ => return Err("WAV 目前支持 8-bit 或 16-bit PCM".to_owned()),
     };
     if samples.is_empty() {
