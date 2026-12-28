@@ -1,6 +1,6 @@
 id = "sky_painter"
 name = "星光画师 · 言灵绘笔 (Sky Painter)"
-version = "0.2.0"
+version = "0.2.1"
 description = "双笔合璧原生模组：「星光画笔」支持 3D 夜空自由绘光、对称万花筒、动画重播与蓝图存取；全新「言灵符笔」支持空中挥毫书写「杀/治/雷/火/镇/起」6 大 3D 发光汉字真言，松手即沿准星破空飞出，触发真实穿透重创与寸草不生、群体治愈净化、召雷、焚天、定身与御风浮空！"
 authors = ["dafeiyu-ya"]
 license = "PolyForm Shield 1.0.0"
