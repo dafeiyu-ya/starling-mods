@@ -7,4 +7,5 @@ license = "PolyForm Shield 1.0.0"
 side = "both"
 
 [native]
+game = "26.3"
 sunrise = "45e8e0192dda58af0e0d7d4c2ea970db439089dc"

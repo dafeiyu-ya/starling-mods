@@ -27,6 +27,11 @@ def validate_mod(mod_dir: pathlib.Path) -> tuple[str, str]:
         raise ValueError(f"{manifest_path}: id and version are required")
     if manifest.get("builtin"):
         raise ValueError(f"{manifest_path}: standalone .smod must not set builtin = true")
+    native = manifest.get("native")
+    if isinstance(native, dict):
+        for req in ("game", "sunrise"):
+            if not native.get(req):
+                raise ValueError(f"{manifest_path}: [native] requires '{req}'")
     for json_file in sorted(mod_dir.rglob("*.json")):
         json.loads(json_file.read_text(encoding="utf-8"))
     return str(mod_id), str(version)
