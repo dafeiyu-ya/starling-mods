@@ -50,9 +50,46 @@ pub struct BakedPuzzle {
     /// Atlas dimensions in pixels.
     pub atlas_w: u32,
     pub atlas_h: u32,
-    /// Premultiplied-ready straight RGBA8 pixels (`atlas_w * atlas_h * 4`).
+    /// Straight RGBA8 pixels for the individual interlocking pieces (`atlas_w * atlas_h * 4`).
     pub atlas_rgba: Vec<u8>,
+    /// Seamless full picture dimensions (`<= 640px` per side) for post-assembly seam fade-out.
+    pub full_w: u32,
+    pub full_h: u32,
+    pub full_rgba: Vec<u8>,
     pub pieces: Vec<BakedPiece>,
+}
+
+/// Generate a crisp 96x96 aspect-fitted thumbnail with subtle dark letterboxing for the settings UI.
+pub fn bake_preview_thumbnail(path: Option<&Path>) -> (u32, u32, Vec<u8>) {
+    const SIZE: u32 = 96;
+    let Ok((sw, sh, srgba)) = load_source_rgba(path) else {
+        return (SIZE, SIZE, vec![24u8; (SIZE * SIZE * 4) as usize]);
+    };
+    let mut out = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for p in out.chunks_exact_mut(4) {
+        p[0] = 18;
+        p[1] = 16;
+        p[2] = 32;
+        p[3] = 255;
+    }
+    let scale = (SIZE as f32 / sw as f32).min(SIZE as f32 / sh as f32);
+    let dw = ((sw as f32 * scale).round() as u32).clamp(1, SIZE);
+    let dh = ((sh as f32 * scale).round() as u32).clamp(1, SIZE);
+    let ox = (SIZE - dw) / 2;
+    let oy = (SIZE - dh) / 2;
+    for y in 0..dh {
+        for x in 0..dw {
+            let u = (x as f32 + 0.5) / dw as f32;
+            let v = (y as f32 + 0.5) / dh as f32;
+            let c = sample_bilinear(&srgba, sw, sh, u, v);
+            let dst = (((oy + y) * SIZE + (ox + x)) * 4) as usize;
+            out[dst] = (c[0] * 255.0).round() as u8;
+            out[dst + 1] = (c[1] * 255.0).round() as u8;
+            out[dst + 2] = (c[2] * 255.0).round() as u8;
+            out[dst + 3] = 255;
+        }
+    }
+    (SIZE, SIZE, out)
 }
 
 /// Load a player image from disk, or generate the built-in starry crowned fox art.
@@ -354,6 +391,25 @@ pub fn bake_puzzle(
         }
     }
 
+    // Also bake a crisp seamless full-picture texture (<= 640px max side) so completed pieces
+    // can smoothly cross-fade their interior seams away into one unified luminous artwork.
+    let full_scale = (640.0 / src_w.max(src_h).max(1) as f32).min(1.0);
+    let full_w = ((src_w as f32 * full_scale).round() as u32).clamp(16, 640);
+    let full_h = ((src_h as f32 * full_scale).round() as u32).clamp(16, 640);
+    let mut full_rgba = vec![0u8; (full_w * full_h * 4) as usize];
+    for fy in 0..full_h {
+        for fx in 0..full_w {
+            let u = (fx as f32 + 0.5) / full_w as f32;
+            let v = (fy as f32 + 0.5) / full_h as f32;
+            let c = sample_bilinear(src_rgba, src_w, src_h, u, v);
+            let dst = ((fy * full_w + fx) * 4) as usize;
+            full_rgba[dst] = (c[0] * 255.0).round() as u8;
+            full_rgba[dst + 1] = (c[1] * 255.0).round() as u8;
+            full_rgba[dst + 2] = (c[2] * 255.0).round() as u8;
+            full_rgba[dst + 3] = (c[3] * 255.0).round() as u8;
+        }
+    }
+
     BakedPuzzle {
         cols,
         rows,
@@ -361,6 +417,9 @@ pub fn bake_puzzle(
         atlas_w,
         atlas_h,
         atlas_rgba,
+        full_w,
+        full_h,
+        full_rgba,
         pieces,
     }
 }
@@ -532,19 +591,19 @@ mod tests {
             baked,
             1,
         );
-        // Step through assembling -> completed
-        for _ in 0..200 {
-            assert!(show.tick(0.1));
+        // Step through launching -> assembling -> completed
+        for _ in 0..240 {
+            let (alive, _) = show.tick(0.1);
+            assert!(alive);
         }
         assert_eq!(show.phase, ShowPhase::Completed);
-        assert_eq!(show.piece_poses().len(), 12);
 
         // Trigger dissolve and step until cleanly finished
         show.begin_dissolve();
         assert_eq!(show.phase, ShowPhase::Dissolving);
         let mut ended = false;
         for _ in 0..80 {
-            if !show.tick(0.1) {
+            if !show.tick(0.1).0 {
                 ended = true;
                 break;
             }

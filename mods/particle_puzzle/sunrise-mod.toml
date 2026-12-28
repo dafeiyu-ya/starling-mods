@@ -1,7 +1,7 @@
 id = "particle_puzzle"
 name = "粒子拼图投影仪 (Particle Puzzle)"
-version = "0.1.1"
-description = "放置粒子拼图投影仪方块，自定义任意图片，通过方块按钮或红石信号触发夜空三段式发光粒子拼图演出。"
+version = "0.2.0"
+description = "3D 星盘粒子拼图投影仪：从方块发射紫金光束到夜空绘制任意图片拼图，支持按钮/红石触发、自定义图片与音乐、烟花孔明灯和配套音效。"
 authors = ["dafeiyu-ya"]
 license = "PolyForm Shield 1.0.0"
 side = "both"

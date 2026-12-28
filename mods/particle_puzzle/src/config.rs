@@ -1,11 +1,15 @@
-//! Per-projector persistent configuration and puzzle image folder discovery.
+//! Per-projector persistent configuration, image & custom music folder discovery.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Special sentinel image name meaning "use the built-in starry crowned fox illustration".
 pub const BUILTIN_IMAGE: &str = "";
+/// Sentinel music key meaning "no background music".
+pub const MUSIC_NONE: &str = "none";
+/// Default romantic music disc when placing a brand-new projector.
+pub const DEFAULT_MUSIC: &str = "disc:minecraft:music_disc.otherside";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FacingMode {
@@ -39,8 +43,6 @@ impl FacingMode {
     }
 
     /// Returns horizontal `(right_x, right_z, forward_x, forward_z)` unit vectors in world space.
-    /// `forward` points from the projector toward where the sky canvas is placed; the canvas
-    /// faces back toward the projector/player.
     pub fn basis(self, fallback_yaw_deg: f32) -> ([f32; 2], [f32; 2]) {
         let yaw_rad = match self {
             Self::AutoPlayer => fallback_yaw_deg.to_radians(),
@@ -49,13 +51,46 @@ impl FacingMode {
             Self::North => 180.0_f32.to_radians(),
             Self::East => 270.0_f32.to_radians(),
         };
-        // Minecraft yaw: 0 = +Z (South), 90 = -X (West), 180 = -Z (North), 270 = +X (East).
         let fwd_x = -yaw_rad.sin();
         let fwd_z = yaw_rad.cos();
-        // Right vector when looking along `fwd` (so image is left-to-right for the viewer).
         let right_x = -fwd_z;
         let right_z = fwd_x;
         ([right_x, right_z], [fwd_x, fwd_z])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TiltPreset {
+    Vertical,
+    #[default]
+    Slight,
+    Medium,
+}
+
+impl TiltPreset {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Vertical => Self::Slight,
+            Self::Slight => Self::Medium,
+            Self::Medium => Self::Vertical,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vertical => "垂直 0°",
+            Self::Slight => "微俯倾 15°",
+            Self::Medium => "俯倾 30°",
+        }
+    }
+
+    /// Downward pitch tilt in radians (tilts the top of the sky canvas slightly toward the viewer).
+    pub fn radians(self) -> f32 {
+        match self {
+            Self::Vertical => 0.0,
+            Self::Slight => 15.0_f32.to_radians(),
+            Self::Medium => 30.0_f32.to_radians(),
+        }
     }
 }
 
@@ -78,23 +113,21 @@ impl DurationPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fast => "紧凑 (12秒)",
-            Self::Standard => "标准 (20秒)",
-            Self::Cinematic => "电影 (30秒)",
+            Self::Fast => "紧凑 (14秒)",
+            Self::Standard => "标准 (22秒)",
+            Self::Cinematic => "电影 (32秒)",
         }
     }
 
-    /// Total seconds from start until the last piece snaps into place.
     pub fn assembly_seconds(self) -> f32 {
         match self {
-            Self::Fast => 12.0,
-            Self::Standard => 20.0,
-            Self::Cinematic => 30.0,
+            Self::Fast => 14.0,
+            Self::Standard => 22.0,
+            Self::Cinematic => 32.0,
         }
     }
 }
 
-/// Grid division presets `(cols, rows)`.
 pub const GRID_PRESETS: &[(u8, u8)] = &[
     (2, 2),
     (3, 2),
@@ -109,24 +142,24 @@ pub const GRID_PRESETS: &[(u8, u8)] = &[
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectorConfig {
-    /// File name inside `puzzles/` folder, or empty string for the built-in starry art.
     pub image_name: String,
     pub cols: u8,
     pub rows: u8,
-    /// Width of the assembled sky image in blocks.
     pub width_blocks: f32,
-    /// Center elevation above the projector block in blocks.
     pub height_offset: f32,
-    /// Horizontal distance in front of the projector block in blocks.
     pub forward_offset: f32,
     pub facing: FacingMode,
+    pub tilt: TiltPreset,
     pub duration: DurationPreset,
-    /// Launch golden fireworks & floating warm lanterns in the night sky.
     pub fireworks: bool,
-    /// Automatically dissolve into stardust after holding the completed picture.
     pub auto_dissolve: bool,
-    /// Add luminous highlights along each jigsaw piece contour.
     pub glow_border: bool,
+    /// Cross-fade away interior jigsaw seams once every piece locks into place.
+    pub seamless_finish: bool,
+    /// Background music selector: `"none"`, `"disc:minecraft:..."`, or `"file:song.ogg"`.
+    pub music_key: String,
+    /// Synchronized launch / amethyst snap / firework sound effects.
+    pub sound_effects: bool,
 }
 
 impl Default for ProjectorConfig {
@@ -139,10 +172,14 @@ impl Default for ProjectorConfig {
             height_offset: 18.0,
             forward_offset: 14.0,
             facing: FacingMode::AutoPlayer,
+            tilt: TiltPreset::Slight,
             duration: DurationPreset::Standard,
             fireworks: true,
             auto_dissolve: false,
             glow_border: true,
+            seamless_finish: true,
+            music_key: DEFAULT_MUSIC.to_owned(),
+            sound_effects: true,
         }
     }
 }
@@ -181,18 +218,19 @@ impl ProjectorConfig {
     }
 }
 
-/// Discovered image entry selectable in the projector UI.
 #[derive(Clone, Debug)]
 pub struct ImageEntry {
-    /// Stored into `ProjectorConfig::image_name` (empty = built-in).
     pub key: String,
-    /// Human-readable display label.
     pub display: String,
-    /// Full path on disk (`None` for the built-in illustration).
     pub path: Option<PathBuf>,
 }
 
-/// Canonical key for a block position inside a dimension.
+#[derive(Clone, Debug)]
+pub struct MusicEntry {
+    pub key: String,
+    pub display: String,
+}
+
 pub fn projector_key(dimension: &str, pos: [i32; 3]) -> String {
     format!("{dimension}@{},{},{}", pos[0], pos[1], pos[2])
 }
@@ -236,18 +274,30 @@ impl ProjectorStore {
         self.entries.insert(projector_key(dimension, pos), cfg);
         self.save(config_dir);
     }
+
+    /// Return all known projector positions inside `dimension` (used for subtle idle crystal dust).
+    pub fn positions_in(&self, dimension: &str) -> Vec<[i32; 3]> {
+        let prefix = format!("{dimension}@");
+        let mut out = Vec::new();
+        for key in self.entries.keys() {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let parts: Vec<i32> = rest.split(',').filter_map(|s| s.parse().ok()).collect();
+            if parts.len() == 3 {
+                out.push([parts[0], parts[1], parts[2]]);
+            }
+        }
+        out
+    }
 }
 
-/// Candidate folders searched for player puzzle images (`Starling/puzzles`, etc.).
 pub fn puzzle_directories(config_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    // Primary: `<game_dir>/puzzles` (on Android this is `Starling/puzzles`!)
     if let Some(game_dir) = config_dir.parent() {
         dirs.push(game_dir.join("puzzles"));
     }
-    // Secondary: `<config_dir>/particle_puzzle/puzzles`
     dirs.push(config_dir.join("particle_puzzle").join("puzzles"));
-    // Android shared storage fallback if game is still in app-private files
     #[cfg(target_os = "android")]
     {
         for shared in [
@@ -263,12 +313,18 @@ pub fn puzzle_directories(config_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Ensure the primary puzzles directory exists and return a friendly display path.
+pub fn music_directories(config_dir: &Path) -> Vec<PathBuf> {
+    puzzle_directories(config_dir)
+        .into_iter()
+        .map(|d| d.join("music"))
+        .collect()
+}
+
 pub fn primary_puzzle_dir_hint(config_dir: &Path) -> String {
     let dirs = puzzle_directories(config_dir);
     if let Some(first) = dirs.first() {
         let _ = std::fs::create_dir_all(first);
-        // Shorten long Android paths for compact UI display.
+        let _ = std::fs::create_dir_all(first.join("music"));
         let s = first.to_string_lossy();
         if let Some(idx) = s.find("Starling/") {
             return s[idx..].to_owned();
@@ -289,14 +345,19 @@ fn is_supported_image(path: &Path) -> bool {
         })
 }
 
-/// Scan all puzzle directories and return available images (always starting with the built-in art).
+fn is_supported_music(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ogg" | "wav"))
+}
+
 pub fn scan_images(config_dir: &Path) -> Vec<ImageEntry> {
     let mut out = vec![ImageEntry {
         key: BUILTIN_IMAGE.to_owned(),
         display: "内置示例：星空皇冠狐".to_owned(),
         path: None,
     }];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let dirs = puzzle_directories(config_dir);
     if let Some(first) = dirs.first() {
         let _ = std::fs::create_dir_all(first);
@@ -327,13 +388,57 @@ pub fn scan_images(config_dir: &Path) -> Vec<ImageEntry> {
     out
 }
 
-/// Resolve an `image_name` to a disk path if it exists.
+pub fn scan_music(config_dir: &Path) -> Vec<MusicEntry> {
+    let mut out = crate::audio::builtin_music_entries();
+    let mut seen = BTreeSet::new();
+    let dirs = music_directories(config_dir);
+    if let Some(first) = dirs.first() {
+        let _ = std::fs::create_dir_all(first);
+    }
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = read
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_supported_music(p))
+            .collect();
+        files.sort();
+        for file in files {
+            let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if seen.insert(name.to_owned()) {
+                out.push(MusicEntry {
+                    key: format!("file:{name}"),
+                    display: format!("本地音乐：{name}"),
+                });
+            }
+        }
+    }
+    out
+}
+
 pub fn resolve_image_path(config_dir: &Path, image_name: &str) -> Option<PathBuf> {
     if image_name.is_empty() {
         return None;
     }
     for dir in puzzle_directories(config_dir) {
         let candidate = dir.join(image_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn resolve_music_path(config_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    if file_name.is_empty() {
+        return None;
+    }
+    for dir in music_directories(config_dir) {
+        let candidate = dir.join(file_name);
         if candidate.is_file() {
             return Some(candidate);
         }

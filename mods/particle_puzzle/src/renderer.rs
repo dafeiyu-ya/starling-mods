@@ -1,12 +1,11 @@
-//! World-space 3D rendering for the Particle Puzzle Projector:
-//! - Primary path: custom optional `RenderPipeline` sampling our baked RGBA jigsaw atlas
-//!   (`TextureSource::DynamicTexture`), drawing double-sided luminous jigsaw pieces at crisp image
-//!   resolution.
-//! - Particle & ambient layer: `WorldDrawContext::quads` draws converging stage-1 particles,
-//!   golden cascading waterfall sparks, snap starbursts, sky fireworks streaks, and warm drifting
-//!   orange lanterns (plus automatic mosaic fallback if the custom pipeline is ever unavailable).
+//! World-space 3D rendering for the Particle Puzzle Projector v0.2:
+//! - Draws interlocking textured jigsaw pieces (`ATLAS_TEX_ID`) and seamless full artwork
+//!   (`FULL_TEX_ID`) via our optional double-sided translucent `RenderPipeline`.
+//! - Draws luminous projector launch beams, glowing dual-layer stardust particles, golden
+//!   cascading waterfalls, weeping-willow firework streaks, layered warm Kongming lanterns, and
+//!   subtle idle crystal motes floating above nearby placed projectors.
 
-use crate::animation::{ActiveShow, ParticleKind, PiecePose};
+use crate::animation::{ActiveShow, FullCanvasPose, ParticleKind, PiecePose};
 use mod_api::{
     ClientHost, DrawBindings, Identifier, MeshDraw, PipelineBlend, RegisterRenderPipelinesEvent,
     RenderPipeline, RenderPipelineRef, Sampler, SamplerAddress, SamplerFilter, TextureSource,
@@ -16,8 +15,9 @@ use mod_api::{
 pub const PIPELINE_ID: &str = "particle_puzzle:jigsaw_piece";
 pub const SHADER_ID: &str = "particle_puzzle:core/puzzle_piece";
 pub const ATLAS_TEX_ID: &str = "particle_puzzle:dynamic/atlas";
+pub const FULL_TEX_ID: &str = "particle_puzzle:dynamic/full";
+pub const PREVIEW_TEX_ID: &str = "particle_puzzle:dynamic/preview";
 
-/// Register the optional translucent double-sided jigsaw piece pipeline.
 pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
     let Ok(id) = Identifier::parse(PIPELINE_ID) else {
         return;
@@ -44,9 +44,8 @@ pub fn register_pipelines(event: &mut RegisterRenderPipelinesEvent<'_>) {
 pub struct RenderState {
     pub pipeline: Option<RenderPipelineRef>,
     uploaded_revision: u64,
-    uploaded_size: (u32, u32),
-    /// Reusable per-frame scratch buffers to avoid allocations on the hot render path.
     vertex_bytes: Vec<u8>,
+    full_vertex_bytes: Vec<u8>,
     world_quads: Vec<WorldQuad>,
     gather_scratch: Vec<([f64; 3], f32, u32)>,
 }
@@ -57,9 +56,14 @@ pub fn resolve_pipeline(render_assets: &dyn mod_api::RenderAssets) -> Option<Ren
         .and_then(|id| render_assets.render_pipeline(&id).ok())
 }
 
-/// Upload or update the dynamic RGBA jigsaw atlas outside any mod mutex lock.
-pub fn upload_atlas_unlocked(host: &mut dyn ClientHost, w: u32, h: u32, rgba: &[u8]) -> bool {
-    let Ok(id) = Identifier::parse(ATLAS_TEX_ID) else {
+pub fn upload_dynamic_unlocked(
+    host: &mut dyn ClientHost,
+    tex_id_str: &str,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> bool {
+    let Ok(id) = Identifier::parse(tex_id_str) else {
         return false;
     };
     if host.update_dynamic_texture(&id, w, h, rgba).is_ok() {
@@ -68,7 +72,7 @@ pub fn upload_atlas_unlocked(host: &mut dyn ClientHost, w: u32, h: u32, rgba: &[
     match host.create_dynamic_texture(&id, w, h, 1, rgba) {
         Ok(()) => true,
         Err(err) => {
-            log::warn!("particle_puzzle: dynamic atlas upload failed: {err:?}");
+            log::warn!("particle_puzzle: dynamic texture upload ({tex_id_str}) failed: {err:?}");
             false
         }
     }
@@ -83,13 +87,66 @@ impl RenderState {
         revision != 0 && self.uploaded_revision != revision
     }
 
-    pub fn mark_uploaded(&mut self, revision: u64, w: u32, h: u32) {
+    pub fn mark_uploaded(&mut self, revision: u64) {
         self.uploaded_revision = revision;
-        self.uploaded_size = (w, h);
     }
 
-    /// Submit all glowing jigsaw pieces, converging particles, golden waterfalls, fireworks and
-    /// drifting lanterns for the current frame.
+    /// Draw subtle violet-gold idle crystal motes above nearby known projectors in this dimension.
+    pub fn submit_idle_projectors(
+        &mut self,
+        view: &WorldRenderView<'_>,
+        draw: &mut dyn WorldDrawContext,
+        projectors: &[[i32; 3]],
+    ) {
+        if projectors.is_empty() {
+            return;
+        }
+        let cam = view.camera.position;
+        let (cam_right, cam_up) = camera_billboard_axes(view.camera.yaw, view.camera.pitch);
+        let t = (view.animation_time as f32) * 0.05;
+        self.world_quads.clear();
+
+        for &[bx, by, bz] in projectors {
+            let ox = f64::from(bx) + 0.5;
+            let oy = f64::from(by) + 1.08;
+            let oz = f64::from(bz) + 0.5;
+            let dx = ox - cam[0];
+            let dy = oy - cam[1];
+            let dz = oz - cam[2];
+            if dx * dx + dy * dy + dz * dz > 48.0 * 48.0 {
+                continue;
+            }
+            for k in 0..4 {
+                let phase =
+                    (t * 0.65 + k as f32 * 0.25 + (bx.wrapping_mul(13) ^ bz) as f32 * 0.1).fract();
+                let angle = (t * 2.2 + k as f32 * 1.57) + bx as f32;
+                let r = 0.14 + phase * 0.18;
+                let pos = [
+                    ox + f64::from(angle.cos() * r),
+                    oy + f64::from(phase * 0.85),
+                    oz + f64::from(angle.sin() * r),
+                ];
+                let alpha = (phase * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                let a8 = (alpha * 200.0).round() as u32;
+                if a8 > 8 {
+                    let rgb = if k % 2 == 0 { 0xFF_E692 } else { 0xB4_8CFF };
+                    push_billboard(
+                        &mut self.world_quads,
+                        pos,
+                        cam_right,
+                        cam_up,
+                        0.042,
+                        0.042,
+                        (a8 << 24) | rgb,
+                    );
+                }
+            }
+        }
+        if !self.world_quads.is_empty() {
+            let _ = draw.quads(&self.world_quads);
+        }
+    }
+
     pub fn submit(
         &mut self,
         view: &WorldRenderView<'_>,
@@ -103,30 +160,55 @@ impl RenderState {
         let (cam_right, cam_up) = camera_billboard_axes(view.camera.yaw, view.camera.pitch);
 
         let poses = show.piece_poses();
+        let full_pose = show.full_canvas_pose();
         let mut drew_textured = false;
 
-        // 1. Textured glowing jigsaw pieces via our custom RenderPipeline + DynamicTexture.
+        // 1a. Interlocking jigsaw pieces (fades out smoothly if seamless finish activates).
         if let Some(pipeline) = self.pipeline
             && self.uploaded_revision == show.texture_revision
-            && !poses.is_empty()
-            && let Ok(tex_id) = Identifier::parse(ATLAS_TEX_ID)
         {
-            self.vertex_bytes.clear();
-            self.vertex_bytes.reserve(poses.len() * 4 * 24);
-            for pose in &poses {
-                let piece = &show.puzzle.pieces[pose.piece_idx];
-                push_piece_quad_vertices(&mut self.vertex_bytes, cam, pose, piece.uv);
+            if !poses.is_empty()
+                && let Ok(tex_id) = Identifier::parse(ATLAS_TEX_ID)
+            {
+                self.vertex_bytes.clear();
+                self.vertex_bytes.reserve(poses.len() * 4 * 24);
+                for pose in &poses {
+                    let piece = &show.puzzle.pieces[pose.piece_idx];
+                    push_piece_quad_vertices(&mut self.vertex_bytes, cam, pose, piece.uv);
+                }
+                let vert_count = (self.vertex_bytes.len() / 24) as u32;
+                if vert_count >= 4 {
+                    let bindings = DrawBindings::default()
+                        .texture("PuzzleTex", TextureSource::DynamicTexture(&tex_id));
+                    if draw
+                        .draw_vertices(
+                            pipeline,
+                            &[&self.vertex_bytes],
+                            None,
+                            MeshDraw::vertices(0..vert_count),
+                            &bindings,
+                        )
+                        .is_ok()
+                    {
+                        drew_textured = true;
+                    }
+                }
             }
-            let vert_count = (self.vertex_bytes.len() / 24) as u32;
-            if vert_count >= 4 {
+
+            // 1b. Seamless full artwork quad cross-fading in after all pieces lock together!
+            if let Some(full) = full_pose
+                && let Ok(full_id) = Identifier::parse(FULL_TEX_ID)
+            {
+                self.full_vertex_bytes.clear();
+                push_full_quad_vertices(&mut self.full_vertex_bytes, cam, &full);
                 let bindings = DrawBindings::default()
-                    .texture("PuzzleTex", TextureSource::DynamicTexture(&tex_id));
+                    .texture("PuzzleTex", TextureSource::DynamicTexture(&full_id));
                 if draw
                     .draw_vertices(
                         pipeline,
-                        &[&self.vertex_bytes],
+                        &[&self.full_vertex_bytes],
                         None,
-                        MeshDraw::vertices(0..vert_count),
+                        MeshDraw::vertices(0..4),
                         &bindings,
                     )
                     .is_ok()
@@ -136,8 +218,7 @@ impl RenderState {
             }
         }
 
-        // 2. Build unlit WorldQuads for particles, golden waterfalls, fireworks, lanterns
-        //    (and fallback mosaic pieces if custom pipeline was unavailable).
+        // 2. Unlit WorldQuads: fine glowing particles, beams, waterfalls, willow fireworks & lanterns.
         self.world_quads.clear();
 
         if !drew_textured {
@@ -146,117 +227,158 @@ impl RenderState {
             }
         }
 
-        // Stage-1 converging particles
+        // Converging stage-1 stardust (dual-layer luminous core + tinted halo!)
         self.gather_scratch.clear();
         show.gathering_particles(&mut self.gather_scratch);
         for &(pos, size, argb) in &self.gather_scratch {
+            let a = (argb >> 24) & 0xFF;
+            let rgb = argb & 0x00FF_FFFF;
+            let halo_a = ((a * 145) / 255).max(8);
             push_billboard(
                 &mut self.world_quads,
                 pos,
                 cam_right,
                 cam_up,
-                size,
-                size,
-                argb,
+                size * 1.45,
+                size * 1.45,
+                (halo_a << 24) | rgb,
+            );
+            push_billboard(
+                &mut self.world_quads,
+                pos,
+                cam_right,
+                cam_up,
+                size * 0.65,
+                size * 0.65,
+                (a << 24) | brighten_rgb(rgb),
             );
         }
 
-        // Live physics particles (golden waterfall, snap bursts, fireworks, warm lanterns)
+        // Live physics particles
         for p in &show.particles {
             let life_t = (p.age / p.max_age).clamp(0.0, 1.0);
             match p.kind {
                 ParticleKind::Lantern => {
-                    // Warm glowing sky lantern: fade in and out gently, upright glowing cylinder + inner core.
-                    let fade = if life_t < 0.12 {
-                        life_t / 0.12
-                    } else if life_t > 0.85 {
-                        (1.0 - life_t) / 0.15
+                    // Three-tier warm glowing Kongming lantern (amber crown, golden body, white flame)
+                    let fade = if life_t < 0.14 {
+                        life_t / 0.14
+                    } else if life_t > 0.84 {
+                        (1.0 - life_t) / 0.16
                     } else {
                         1.0
                     };
-                    let a_outer = (fade * 210.0).round() as u32;
+                    let a_halo = (fade * 85.0).round() as u32;
+                    let a_body = (fade * 215.0).round() as u32;
                     let a_core = (fade * 255.0).round() as u32;
-                    if a_outer > 6 {
-                        // Outer warm amber body (taller than wide, like a Kongming lantern)
+                    if a_body > 8 {
+                        // Soft warm atmospheric halo
                         push_billboard(
                             &mut self.world_quads,
                             p.pos,
                             cam_right,
                             [0.0, 1.0, 0.0],
-                            p.size * 0.72,
-                            p.size * 1.18,
-                            (a_outer << 24) | 0xFF_7A26,
+                            p.size * 1.15,
+                            p.size * 1.45,
+                            (a_halo << 24) | 0xFF_8C38,
                         );
-                        // Bright incandescent bottom flame core
+                        // Upper warm crimson-orange lantern dome
                         push_billboard(
                             &mut self.world_quads,
-                            [p.pos[0], p.pos[1] - f64::from(p.size * 0.18), p.pos[2]],
+                            [p.pos[0], p.pos[1] + f64::from(p.size * 0.18), p.pos[2]],
                             cam_right,
                             [0.0, 1.0, 0.0],
-                            p.size * 0.38,
-                            p.size * 0.48,
-                            (a_core << 24) | 0xFF_F2B2,
+                            p.size * 0.52,
+                            p.size * 0.62,
+                            (a_body << 24) | 0xE8_581E,
+                        );
+                        // Lower glowing amber belly
+                        push_billboard(
+                            &mut self.world_quads,
+                            [p.pos[0], p.pos[1] - f64::from(p.size * 0.12), p.pos[2]],
+                            cam_right,
+                            [0.0, 1.0, 0.0],
+                            p.size * 0.44,
+                            p.size * 0.45,
+                            (a_body << 24) | 0xFF_B44A,
+                        );
+                        // Incandescent flame wick at bottom
+                        push_billboard(
+                            &mut self.world_quads,
+                            [p.pos[0], p.pos[1] - f64::from(p.size * 0.30), p.pos[2]],
+                            cam_right,
+                            [0.0, 1.0, 0.0],
+                            p.size * 0.22,
+                            p.size * 0.24,
+                            (a_core << 24) | 0xFF_FAE0,
+                        );
+                    }
+                }
+                ParticleKind::FireworkRocket | ParticleKind::BeamTrail => {
+                    let fade = (1.0 - life_t * 0.85).clamp(0.0, 1.0);
+                    let a8 = (fade * 245.0).round() as u32;
+                    if a8 > 8 {
+                        push_velocity_streak(
+                            &mut self.world_quads,
+                            cam,
+                            cam_right,
+                            p.pos,
+                            p.vel,
+                            p.size * 0.55,
+                            0.18,
+                            0.45,
+                            2.2,
+                            (a8 << 24) | p.rgb,
                         );
                     }
                 }
                 ParticleKind::FireworkStreak => {
-                    // Elongated glowing streak along velocity vector!
+                    // Slender weeping-willow firework ray with twinkling tail spark!
                     let fade = (1.0 - life_t * life_t).clamp(0.0, 1.0);
-                    let a8 = (fade * 250.0).round() as u32;
+                    let twinkle = if life_t > 0.62 {
+                        (((p.age * 28.0).sin() * 0.5 + 0.5) * 0.75 + 0.25)
+                    } else {
+                        1.0
+                    };
+                    let a8 = (fade * twinkle * 248.0).round() as u32;
                     if a8 > 8 {
-                        let speed =
-                            (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
-                                .sqrt()
-                                .max(0.1);
-                        let dir = [p.vel[0] / speed, p.vel[1] / speed, p.vel[2] / speed];
-                        let tail_len = (speed * 0.14).clamp(0.35, 1.45);
-                        let view_dir = [
-                            (cam[0] - p.pos[0]) as f32,
-                            (cam[1] - p.pos[1]) as f32,
-                            (cam[2] - p.pos[2]) as f32,
-                        ];
-                        let side = normalize_or(cross(dir, view_dir), cam_right);
-                        let hw = p.size * 0.36;
-                        let head = p.pos;
-                        let tail = [
-                            p.pos[0] - f64::from(dir[0] * tail_len),
-                            p.pos[1] - f64::from(dir[1] * tail_len),
-                            p.pos[2] - f64::from(dir[2] * tail_len),
-                        ];
-                        let corners = [
-                            [
-                                head[0] - f64::from(side[0] * hw),
-                                head[1] - f64::from(side[1] * hw),
-                                head[2] - f64::from(side[2] * hw),
-                            ],
-                            [
-                                tail[0] - f64::from(side[0] * hw * 0.4),
-                                tail[1] - f64::from(side[1] * hw * 0.4),
-                                tail[2] - f64::from(side[2] * hw * 0.4),
-                            ],
-                            [
-                                tail[0] + f64::from(side[0] * hw * 0.4),
-                                tail[1] + f64::from(side[1] * hw * 0.4),
-                                tail[2] + f64::from(side[2] * hw * 0.4),
-                            ],
-                            [
-                                head[0] + f64::from(side[0] * hw),
-                                head[1] + f64::from(side[1] * hw),
-                                head[2] + f64::from(side[2] * hw),
-                            ],
-                        ];
-                        self.world_quads.push(WorldQuad::new(
-                            corners,
+                        push_velocity_streak(
+                            &mut self.world_quads,
+                            cam,
+                            cam_right,
+                            p.pos,
+                            p.vel,
+                            p.size * 0.42,
+                            0.16,
+                            0.35,
+                            1.85,
                             (a8 << 24) | p.rgb,
-                            WorldDepth::Tested,
-                        ));
+                        );
                     }
                 }
-                ParticleKind::GoldWaterfall | ParticleKind::Spark => {
+                ParticleKind::GoldWaterfall => {
                     let fade = (1.0 - life_t).clamp(0.0, 1.0);
-                    let a8 = (fade * 245.0).round() as u32;
+                    let a8 = (fade * 240.0).round() as u32;
                     if a8 > 8 {
-                        let sz = p.size * (0.55 + 0.55 * fade);
+                        // Elongated vertical golden starlight droplets
+                        push_velocity_streak(
+                            &mut self.world_quads,
+                            cam,
+                            cam_right,
+                            p.pos,
+                            p.vel,
+                            p.size * 0.52,
+                            0.11,
+                            0.16,
+                            0.78,
+                            (a8 << 24) | p.rgb,
+                        );
+                    }
+                }
+                ParticleKind::Spark => {
+                    let fade = (1.0 - life_t).clamp(0.0, 1.0);
+                    let a8 = (fade * 240.0).round() as u32;
+                    if a8 > 8 {
+                        let sz = p.size * (0.55 + 0.45 * fade);
                         push_billboard(
                             &mut self.world_quads,
                             p.pos,
@@ -277,8 +399,68 @@ impl RenderState {
     }
 }
 
-/// Append 4 `VertexFormat::position_tex_color` vertices (24 bytes each, camera-relative positions)
-/// representing one jigsaw piece quad (top-left, bottom-left, bottom-right, top-right).
+fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPose) {
+    let rx = f64::from(pose.right_axis[0] * pose.half_w);
+    let ry = f64::from(pose.right_axis[1] * pose.half_w);
+    let rz = f64::from(pose.right_axis[2] * pose.half_w);
+    let ux = f64::from(pose.up_axis[0] * pose.half_h);
+    let uy = f64::from(pose.up_axis[1] * pose.half_h);
+    let uz = f64::from(pose.up_axis[2] * pose.half_h);
+
+    let cx = pose.center[0] - cam[0];
+    let cy = pose.center[1] - cam[1];
+    let cz = pose.center[2] - cam[2];
+
+    let color = [
+        255u8,
+        255u8,
+        255u8,
+        (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    let verts: [([f32; 3], [f32; 2]); 4] = [
+        (
+            [
+                (cx - rx + ux) as f32,
+                (cy - ry + uy) as f32,
+                (cz - rz + uz) as f32,
+            ],
+            [0.0, 0.0],
+        ),
+        (
+            [
+                (cx - rx - ux) as f32,
+                (cy - ry - uy) as f32,
+                (cz - rz - uz) as f32,
+            ],
+            [0.0, 1.0],
+        ),
+        (
+            [
+                (cx + rx - ux) as f32,
+                (cy + ry - uy) as f32,
+                (cz + rz - uz) as f32,
+            ],
+            [1.0, 1.0],
+        ),
+        (
+            [
+                (cx + rx + ux) as f32,
+                (cy + ry + uy) as f32,
+                (cz + rz + uz) as f32,
+            ],
+            [1.0, 0.0],
+        ),
+    ];
+    for (pos, tex) in verts {
+        buf.extend_from_slice(&pos[0].to_le_bytes());
+        buf.extend_from_slice(&pos[1].to_le_bytes());
+        buf.extend_from_slice(&pos[2].to_le_bytes());
+        buf.extend_from_slice(&tex[0].to_le_bytes());
+        buf.extend_from_slice(&tex[1].to_le_bytes());
+        buf.extend_from_slice(&color);
+    }
+}
+
 fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, uv: [f32; 4]) {
     let rx = f64::from(pose.right_axis[0] * pose.half_w);
     let ry = f64::from(pose.right_axis[1] * pose.half_w);
@@ -292,14 +474,12 @@ fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, 
     let cz = pose.center[2] - cam[2];
 
     let [u0, v0, u1, v1] = uv;
-    // Slight cool-white brightness boost when condensing or snapping into place.
-    let tint_r = 255u8;
-    let tint_g = 255u8;
-    let tint_b = 255u8;
-    let tint_a = (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let color = [tint_r, tint_g, tint_b, tint_a];
-
-    // Quad corner order: top-left, bottom-left, bottom-right, top-right.
+    let color = [
+        255u8,
+        255u8,
+        255u8,
+        (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
     let verts: [([f32; 3], [f32; 2]); 4] = [
         (
             [
@@ -344,11 +524,10 @@ fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, 
         buf.extend_from_slice(&color);
     }
 
-    // If `flash > 0.05`, overlay a subtle extra luminous glow pass slightly offset toward viewer.
     if pose.flash > 0.05 {
-        let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.75) * 180.0).round() as u8;
+        let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.72) * 175.0).round() as u8;
         if glow_a > 6 {
-            let glow_color = [220u8, 245u8, 255u8, glow_a];
+            let glow_color = [225u8, 246u8, 255u8, glow_a];
             for (pos, tex) in verts {
                 buf.extend_from_slice(&pos[0].to_le_bytes());
                 buf.extend_from_slice(&pos[1].to_le_bytes());
@@ -361,7 +540,6 @@ fn push_piece_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &PiecePose, 
     }
 }
 
-/// Fallback mosaic renderer using pure `WorldQuad`s if a GPU cannot compile the custom pipeline.
 fn push_fallback_mosaic_piece(out: &mut Vec<WorldQuad>, show: &ActiveShow, pose: &PiecePose) {
     let piece = &show.puzzle.pieces[pose.piece_idx];
     let a8 = (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -397,6 +575,60 @@ fn push_fallback_mosaic_piece(out: &mut Vec<WorldQuad>, show: &ActiveShow, pose:
             WorldDepth::Tested,
         ));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_velocity_streak(
+    out: &mut Vec<WorldQuad>,
+    cam: [f64; 3],
+    cam_right: [f32; 3],
+    pos: [f64; 3],
+    vel: [f32; 3],
+    half_width: f32,
+    len_factor: f32,
+    min_len: f32,
+    max_len: f32,
+    argb: u32,
+) {
+    let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
+        .sqrt()
+        .max(0.05);
+    let dir = [vel[0] / speed, vel[1] / speed, vel[2] / speed];
+    let tail_len = (speed * len_factor).clamp(min_len, max_len);
+    let view_dir = [
+        (cam[0] - pos[0]) as f32,
+        (cam[1] - pos[1]) as f32,
+        (cam[2] - pos[2]) as f32,
+    ];
+    let side = normalize_or(cross(dir, view_dir), cam_right);
+    let tail = [
+        pos[0] - f64::from(dir[0] * tail_len),
+        pos[1] - f64::from(dir[1] * tail_len),
+        pos[2] - f64::from(dir[2] * tail_len),
+    ];
+    let corners = [
+        [
+            pos[0] - f64::from(side[0] * half_width),
+            pos[1] - f64::from(side[1] * half_width),
+            pos[2] - f64::from(side[2] * half_width),
+        ],
+        [
+            tail[0] - f64::from(side[0] * half_width * 0.25),
+            tail[1] - f64::from(side[1] * half_width * 0.25),
+            tail[2] - f64::from(side[2] * half_width * 0.25),
+        ],
+        [
+            tail[0] + f64::from(side[0] * half_width * 0.25),
+            tail[1] + f64::from(side[1] * half_width * 0.25),
+            tail[2] + f64::from(side[2] * half_width * 0.25),
+        ],
+        [
+            pos[0] + f64::from(side[0] * half_width),
+            pos[1] + f64::from(side[1] * half_width),
+            pos[2] + f64::from(side[2] * half_width),
+        ],
+    ];
+    out.push(WorldQuad::new(corners, argb, WorldDepth::Tested));
 }
 
 fn push_billboard(
@@ -437,6 +669,13 @@ fn push_billboard(
         ],
     ];
     out.push(WorldQuad::new(corners, argb, WorldDepth::Tested));
+}
+
+fn brighten_rgb(rgb: u32) -> u32 {
+    let r = (((rgb >> 16) & 0xFF) + 90).min(255);
+    let g = (((rgb >> 8) & 0xFF) + 90).min(255);
+    let b = ((rgb & 0xFF) + 90).min(255);
+    (r << 16) | (g << 8) | b
 }
 
 fn camera_billboard_axes(yaw_deg: f32, pitch_deg: f32) -> ([f32; 3], [f32; 3]) {

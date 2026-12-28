@@ -1,39 +1,37 @@
-//! Particle Puzzle Projector (`particle_puzzle`) — built-in toggleable mod for Starling/Sunrise.
+//! Particle Puzzle Projector (`particle_puzzle` v0.2.0) — standalone native mod for Starling/Sunrise.
 //!
-//! Adds the `particle_puzzle:puzzle_projector` block:
-//! - Right-click the block to open its Chinese settings screen (pick any photo from `Starling/puzzles/`,
-//!   configure jigsaw grid, sky width/height/distance, facing, duration, fireworks & lanterns, or
-//!   press the built-in Trigger button).
-//! - Sneak-right-click to attach a vanilla Button / Lever or wire redstone to the block; powering it
-//!   triggers the configured 3-stage cinematic sky jigsaw particle show automatically!
-//! - Also provides `/puzzle` client helper commands (`/puzzle play`, `/puzzle list`, `/puzzle dissolve`,
-//!   `/puzzle stop`).
+//! Features:
+//! - 3D astrolabe projector block (`particle_puzzle:puzzle_projector`) with idle crystal dust.
+//! - Right-click to open the Chinese settings screen with live photo thumbnail preview, music &
+//!   sound-effect controls, grid/tilt/size/height/distance/fireworks/seamless-finish toggles.
+//! - Sneak-right-click to attach vanilla Buttons/Levers or wire redstone; rising-edge power
+//!   automatically launches a violet-gold particle beam from the projector lens into the sky!
+//! - Supports vanilla Minecraft music discs AND custom `.ogg` / `.wav` files in `Starling/puzzles/music/`.
 
 pub mod animation;
+pub mod audio;
 pub mod config;
 pub mod jigsaw;
 pub mod renderer;
 pub mod ui;
 
 use animation::ActiveShow;
+use audio::ActiveMusic;
 use config::{ProjectorConfig, ProjectorStore, projector_key};
 use mod_api::{
     BlockPart, ClientHost, ClientReloadHost, ClientResourcesReloadedEvent, ClientSetupContext,
     ClientSetupEvent, Command, CommandArgumentValue, Hooks, HostSide, InteractionResult,
     LevelWriteHost, NeighborChangedEvent, RegisterClientCommandsEvent,
     RegisterRenderPipelinesEvent, Registrar, RegistrationContext, RenderFramePreEvent,
-    ScreenInitPostEvent, ScreenRenderPostEvent, SubmitCustomGeometryEvent, Text,
+    ScreenInitPostEvent, ScreenRenderBackgroundEvent, SubmitCustomGeometryEvent, Text,
     UseWithoutItemEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-/// Built-in mod identifier (matches `id` in `sunrise-mod.toml`).
 pub const MOD_ID: &str = "particle_puzzle";
-/// Block identifier declared in `data/particle_puzzle/sunrise/block/puzzle_projector.json`.
 pub const PROJECTOR_BLOCK_ID: &str = "particle_puzzle:puzzle_projector";
-/// Embedded manifest for built-in mod registration.
 pub const MANIFEST_TOML: &str = include_str!("../sunrise-mod.toml");
 
 #[derive(Clone, Debug)]
@@ -47,16 +45,13 @@ pub(crate) struct SharedState {
     pub store: ProjectorStore,
     pub editing: ui::EditingSession,
     pub active_show: Option<ActiveShow>,
+    pub active_music: Option<ActiveMusic>,
     pub render: renderer::RenderState,
-    /// Last observed camera yaw & dimension (used when `FacingMode::AutoPlayer` triggers via redstone).
     pub last_camera_yaw: f32,
     pub last_camera_pos: [f64; 3],
     pub last_dimension: String,
-    /// Per-projector previous redstone powered state to detect rising edges (`false -> true`).
     redstone_powered: HashMap<String, bool>,
-    /// Queue of redstone triggers fired on the server thread, drained on the client frame.
     pending_triggers: VecDeque<RedstoneTrigger>,
-    /// Deferred screen reopen requested from a button callback (flushed safely on `render_frame_pre`).
     pub pending_reopen: bool,
     texture_revision: u64,
 }
@@ -68,6 +63,7 @@ impl Default for SharedState {
             store: ProjectorStore::default(),
             editing: ui::EditingSession::default(),
             active_show: None,
+            active_music: None,
             render: renderer::RenderState::default(),
             last_camera_yaw: 0.0,
             last_camera_pos: [0.0, 64.0, 0.0],
@@ -96,32 +92,48 @@ impl SharedState {
         self.store.set(&dim, pos, cfg, config_dir);
     }
 
-    /// Populate `editing` state under lock; caller MUST release `SHARED` before calling
-    /// `host.mod_screen_open(MOD_ID)` so `screen_init_post` never deadlocks on `SHARED`.
+    /// Populate editor state under `SHARED`; caller MUST drop lock before calling `mod_screen_open`.
     pub fn prepare_editor_for(&mut self, config_dir: &Path, dimension: &str, pos: [i32; 3]) {
         self.ensure_store_loaded(config_dir);
         let cfg = self.store.get(dimension, pos);
         let images = config::scan_images(config_dir);
+        let musics = config::scan_music(config_dir);
         let folder_hint = config::primary_puzzle_dir_hint(config_dir);
         self.editing = ui::EditingSession {
             dimension: dimension.to_owned(),
             pos,
             config: cfg,
             images,
+            musics,
             folder_hint,
             status_line: String::new(),
+            preview_ready: false,
+            preview_dirty: true,
         };
     }
 
-    /// Build a baked `ActiveShow` without holding any `ClientHost` reference; caller uploads the
-    /// dynamic texture on `ClientHost` outside `SHARED`.
+    /// Prepare show + dynamic texture payloads under `SHARED`, returning data for unlocked GPU upload.
+    #[allow(clippy::type_complexity)]
     pub fn prepare_show(
         &mut self,
         config_dir: &Path,
         dimension: &str,
         pos: [i32; 3],
         cfg: &ProjectorConfig,
-    ) -> Result<(String, u64, u32, u32, Vec<u8>), String> {
+    ) -> Result<
+        (
+            String,
+            u64,
+            u32,
+            u32,
+            Vec<u8>,
+            u32,
+            u32,
+            Vec<u8>,
+            Option<ActiveMusic>,
+        ),
+        String,
+    > {
         self.ensure_store_loaded(config_dir);
         let resolved = config::resolve_image_path(config_dir, &cfg.image_name);
         if !cfg.image_name.is_empty() && resolved.is_none() {
@@ -137,6 +149,10 @@ impl SharedState {
         let atlas_w = baked.atlas_w;
         let atlas_h = baked.atlas_h;
         let atlas_rgba = baked.atlas_rgba.clone();
+        let full_w = baked.full_w;
+        let full_h = baked.full_h;
+        let full_rgba = baked.full_rgba.clone();
+
         self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
         let rev = self.texture_revision;
         let show = ActiveShow::start(
@@ -148,6 +164,8 @@ impl SharedState {
             rev,
         );
         self.active_show = Some(show);
+        let old_music = self.active_music.take();
+
         let title = if cfg.image_name.is_empty() {
             "内置示例：星空皇冠狐"
         } else {
@@ -155,18 +173,33 @@ impl SharedState {
         };
         Ok((
             format!(
-                "§e[粒子拼图]§r 已触发「{title}」（{}×{} 块，仰望夜空欣赏演出！）",
+                "§e[粒子拼图]§r 投影仪已发射光束，正在绘制「{title}」（{}×{} 块）！",
                 cfg.cols, cfg.rows
             ),
             rev,
             atlas_w,
             atlas_h,
             atlas_rgba,
+            full_w,
+            full_h,
+            full_rgba,
+            old_music,
         ))
     }
 }
 
-/// Start a puzzle show cleanly without ever holding `SHARED` across any `ClientHost` call.
+/// Stop active show and gracefully fade/stop any playing background music outside `SHARED`.
+pub(crate) fn stop_show_and_music_unlocked(host: &dyn ClientHost) {
+    let old_music = SHARED.lock().ok().and_then(|mut sh| {
+        sh.active_show = None;
+        sh.active_music.take()
+    });
+    if let Some(music) = old_music {
+        music.stop(host);
+    }
+}
+
+/// Start a puzzle show (textures + music) without ever holding `SHARED` across `ClientHost` calls.
 pub(crate) fn trigger_show_unlocked(
     host: &mut dyn ClientHost,
     dimension: &str,
@@ -174,15 +207,55 @@ pub(crate) fn trigger_show_unlocked(
     cfg: &ProjectorConfig,
 ) -> Result<String, String> {
     let dir = host.config_dir().to_path_buf();
-    let (msg, rev, w, h, rgba) = {
+    let (msg, rev, aw, ah, argba, fw, fh, frgba, old_music) = {
         let mut sh = SHARED.lock().map_err(|_| "内部状态锁定失败".to_owned())?;
         sh.prepare_show(&dir, dimension, pos, cfg)?
     };
-    let uploaded = renderer::upload_atlas_unlocked(host, w, h, &rgba);
-    if uploaded && let Ok(mut sh) = SHARED.lock() {
-        sh.render.mark_uploaded(rev, w, h);
+    if let Some(music) = old_music {
+        music.stop(host);
+    }
+    let ok_atlas = renderer::upload_dynamic_unlocked(host, renderer::ATLAS_TEX_ID, aw, ah, &argba);
+    let ok_full = renderer::upload_dynamic_unlocked(host, renderer::FULL_TEX_ID, fw, fh, &frgba);
+    if ok_atlas
+        && ok_full
+        && let Ok(mut sh) = SHARED.lock()
+    {
+        sh.render.mark_uploaded(rev);
+    }
+
+    match audio::start_music(host, &dir, &cfg.music_key) {
+        Ok(Some(handle)) => {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.active_music = Some(handle);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let _ = host.chat_line(Text::literal(format!("§e[粒子拼图] 音乐提示：{err}")));
+        }
     }
     Ok(msg)
+}
+
+/// Refresh the settings UI's live image thumbnail preview outside `SHARED`.
+fn upload_preview_if_dirty_unlocked(host: &mut dyn ClientHost) {
+    let task = SHARED.lock().ok().and_then(|mut sh| {
+        if !sh.editing.preview_dirty {
+            return None;
+        }
+        sh.editing.preview_dirty = false;
+        let dir = host.config_dir().to_path_buf();
+        let path = config::resolve_image_path(&dir, &sh.editing.config.image_name);
+        Some(path)
+    });
+    let Some(path) = task else {
+        return;
+    };
+    let (w, h, rgba) = jigsaw::bake_preview_thumbnail(path.as_deref());
+    let ok = renderer::upload_dynamic_unlocked(host, renderer::PREVIEW_TEX_ID, w, h, &rgba);
+    if let Ok(mut sh) = SHARED.lock() {
+        sh.editing.preview_ready = ok;
+    }
 }
 
 pub(crate) static SHARED: LazyLock<Mutex<SharedState>> =
@@ -197,8 +270,6 @@ impl BlockPart for ProjectorBlockPart {
         host: HostSide<'_>,
         event: &mut UseWithoutItemEvent<'_>,
     ) -> Option<InteractionResult> {
-        // Right-clicking the projector block (without sneaking to attach a button/lever)
-        // opens the projector's configuration screen on the client.
         if let HostSide::Client(client) = host {
             let dir = client.config_dir().to_path_buf();
             let dim = event.click.dimension.key().id().to_owned();
@@ -208,7 +279,7 @@ impl BlockPart for ProjectorBlockPart {
                     sh.prepare_editor_for(&dir, &dim, pos);
                 }
             }
-            // Release SHARED before opening the screen so `screen_init_post` never deadlocks!
+            upload_preview_if_dirty_unlocked(client);
             client.mod_screen_open(MOD_ID);
             return Some(InteractionResult::Success);
         }
@@ -235,7 +306,6 @@ impl BlockPart for ProjectorBlockPart {
 #[derive(Default)]
 pub struct ParticlePuzzleMod;
 
-/// Entry point discovered by `sunrise-official/build.rs` and `sunrise-android`.
 pub fn mod_hooks() -> Box<dyn Hooks> {
     Box::new(ParticlePuzzleMod)
 }
@@ -271,7 +341,7 @@ impl Hooks for ParticlePuzzleMod {
     ) {
         if let Ok(mut sh) = SHARED.lock() {
             sh.render.refresh_pipeline(host.render_assets());
-            // Force dynamic texture re-upload on next frame after resource reload.
+            sh.editing.preview_dirty = true;
             if sh.active_show.is_some() {
                 let next_rev = sh.texture_revision.wrapping_add(1).max(1);
                 sh.texture_revision = next_rev;
@@ -287,7 +357,7 @@ impl Hooks for ParticlePuzzleMod {
         _host: &mut dyn ClientHost,
         event: &mut RegisterClientCommandsEvent<'_>,
     ) {
-        let help = "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle list | /puzzle dissolve | /puzzle stop | /puzzle open";
+        let help = "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open";
         event
             .commands
             .push(Command::new("puzzle").executes_client(move |host, _| {
@@ -313,7 +383,12 @@ impl Hooks for ParticlePuzzleMod {
     fn render_frame_pre(&self, host: &mut dyn ClientHost, event: &mut RenderFramePreEvent) {
         let dir = host.config_dir().to_path_buf();
 
-        // 1. Flush any deferred settings UI rebuild safely outside button callbacks and locks.
+        // 1. Upload updated live thumbnail preview if the player switched images in UI.
+        if host.mod_screen() == Some(MOD_ID) {
+            upload_preview_if_dirty_unlocked(host);
+        }
+
+        // 2. Flush any deferred UI rebuild safely outside button callbacks and locks.
         let reopen = SHARED
             .lock()
             .map(|mut sh| std::mem::take(&mut sh.pending_reopen))
@@ -322,7 +397,7 @@ impl Hooks for ParticlePuzzleMod {
             host.mod_screen_open(MOD_ID);
         }
 
-        // 2. Drain redstone triggers queued from the server thread, then trigger outside SHARED.
+        // 3. Drain redstone triggers queued from the server thread.
         let triggers: Vec<(String, [i32; 3], ProjectorConfig)> = if let Ok(mut sh) = SHARED.lock() {
             sh.ensure_store_loaded(&dir);
             let mut batch = Vec::new();
@@ -345,41 +420,61 @@ impl Hooks for ParticlePuzzleMod {
             }
         }
 
-        // 3. Advance active sky puzzle show & check if pipeline/atlas needs re-upload after reload.
-        let (need_pipeline, pending_upload) = if let Ok(mut sh) = SHARED.lock() {
-            if let Some(show) = &mut sh.active_show {
-                let alive = show.tick(event.elapsed.as_secs_f32());
-                if !alive {
-                    sh.active_show = None;
+        // 4. Advance active show, gather audio cues & check texture/pipeline re-upload.
+        let (cues, finished_music, need_pipeline, pending_upload) =
+            if let Ok(mut sh) = SHARED.lock() {
+                let mut frame_cues = Vec::new();
+                let mut ended_music = None;
+                if let Some(show) = &mut sh.active_show {
+                    let (alive, emitted) = show.tick(event.elapsed.as_secs_f32());
+                    frame_cues = emitted;
+                    if !alive {
+                        sh.active_show = None;
+                        ended_music = sh.active_music.take();
+                    }
                 }
-            }
-            let need_pipe = sh.active_show.is_some() && sh.render.pipeline.is_none();
-            let upload = sh.active_show.as_ref().and_then(|show| {
-                sh.render.needs_upload(show.texture_revision).then(|| {
-                    (
-                        show.texture_revision,
-                        show.puzzle.atlas_w,
-                        show.puzzle.atlas_h,
-                        show.puzzle.atlas_rgba.clone(),
-                    )
-                })
-            });
-            (need_pipe, upload)
-        } else {
-            (false, None)
-        };
+                let need_pipe = sh.active_show.is_some() && sh.render.pipeline.is_none();
+                let upload = sh.active_show.as_ref().and_then(|show| {
+                    sh.render.needs_upload(show.texture_revision).then(|| {
+                        (
+                            show.texture_revision,
+                            show.puzzle.atlas_w,
+                            show.puzzle.atlas_h,
+                            show.puzzle.atlas_rgba.clone(),
+                            show.puzzle.full_w,
+                            show.puzzle.full_h,
+                            show.puzzle.full_rgba.clone(),
+                        )
+                    })
+                });
+                (frame_cues, ended_music, need_pipe, upload)
+            } else {
+                (Vec::new(), None, false, None)
+            };
 
+        for cue in cues {
+            audio::play_cue(host, cue);
+        }
+        if let Some(music) = finished_music {
+            music.stop(host);
+        }
         if need_pipeline {
             let pipe = renderer::resolve_pipeline(host.render_assets());
             if let Ok(mut sh) = SHARED.lock() {
                 sh.render.pipeline = pipe;
             }
         }
-        if let Some((rev, w, h, rgba)) = pending_upload
-            && renderer::upload_atlas_unlocked(host, w, h, &rgba)
-            && let Ok(mut sh) = SHARED.lock()
-        {
-            sh.render.mark_uploaded(rev, w, h);
+        if let Some((rev, aw, ah, argba, fw, fh, frgba)) = pending_upload {
+            let ok1 =
+                renderer::upload_dynamic_unlocked(host, renderer::ATLAS_TEX_ID, aw, ah, &argba);
+            let ok2 =
+                renderer::upload_dynamic_unlocked(host, renderer::FULL_TEX_ID, fw, fh, &frgba);
+            if ok1
+                && ok2
+                && let Ok(mut sh) = SHARED.lock()
+            {
+                sh.render.mark_uploaded(rev);
+            }
         }
     }
 
@@ -396,6 +491,10 @@ impl Hooks for ParticlePuzzleMod {
         if sh.last_dimension != event.view.camera.dimension {
             sh.last_dimension = event.view.camera.dimension.clone();
         }
+        let idle_positions = sh.store.positions_in(&event.view.camera.dimension);
+        sh.render
+            .submit_idle_projectors(event.view, event.draw, &idle_positions);
+
         if let Some(taken) = sh.active_show.take() {
             sh.render.submit(event.view, event.draw, &taken);
             sh.active_show = Some(taken);
@@ -406,8 +505,12 @@ impl Hooks for ParticlePuzzleMod {
         ui::init_screen(host, event);
     }
 
-    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
-        ui::render_screen(host, event);
+    fn screen_render_background(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenRenderBackgroundEvent<'_>,
+    ) {
+        ui::render_background(host, event);
     }
 }
 
@@ -418,10 +521,36 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             let imgs = config::scan_images(&dir);
             let hint = config::primary_puzzle_dir_hint(&dir);
             if imgs.len() <= 1 {
-                format!("§e[粒子拼图]§r 目录 {hint} 暂无自定义图片，当前可使用内置示例图。放入 PNG/JPG/WebP 后即可选用。")
+                format!(
+                    "§e[粒子拼图]§r 图片目录 {hint} 暂无自定义图片，可使用内置示例图。放入 PNG/JPG/WebP 后即可选用。"
+                )
             } else {
                 let names: Vec<&str> = imgs.iter().skip(1).map(|i| i.display.as_str()).collect();
-                format!("§e[粒子拼图]§r 目录 {hint} 中的图片（{}张）：{}", names.len(), names.join("、"))
+                format!(
+                    "§e[粒子拼图]§r 目录 {hint} 中的图片（{}张）：{}",
+                    names.len(),
+                    names.join("、")
+                )
+            }
+        }
+        "music" => {
+            let tracks = config::scan_music(&dir);
+            let hint = config::primary_puzzle_dir_hint(&dir);
+            let custom: Vec<&str> = tracks
+                .iter()
+                .filter(|t| t.key.starts_with("file:"))
+                .map(|t| t.display.as_str())
+                .collect();
+            if custom.is_empty() {
+                format!(
+                    "§e[粒子拼图]§r 音乐目录 {hint}/music 暂无本地文件（支持 .ogg / .wav），目前可使用 8 首内置原版唱片。"
+                )
+            } else {
+                format!(
+                    "§e[粒子拼图]§r 目录 {hint}/music 中的本地音乐（{}首）：{}",
+                    custom.len(),
+                    custom.join("、")
+                )
             }
         }
         "play" => {
@@ -459,10 +588,8 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
             "§7[粒子拼图] 当前没有正在播放的拼图演出。".to_owned()
         }
         "stop" => {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.active_show = None;
-            }
-            "§e[粒子拼图]§r 已停止当前演出。".to_owned()
+            stop_show_and_music_unlocked(host);
+            "§e[粒子拼图]§r 已停止当前演出与背景音乐。".to_owned()
         }
         "open" => {
             let ok = if let Ok(mut sh) = SHARED.lock() {
@@ -478,11 +605,12 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
                 false
             };
             if ok {
+                upload_preview_if_dirty_unlocked(host);
                 host.mod_screen_open(MOD_ID);
                 return "§e[粒子拼图]§r 已打开投影仪设置界面。".to_owned();
             }
             "§c[粒子拼图] 无法打开设置界面".to_owned()
         }
-        _ => "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle list | /puzzle dissolve | /puzzle stop | /puzzle open".to_owned(),
+        _ => "§e[粒子拼图]§r 用法：/puzzle play [图片名] | /puzzle list | /puzzle music | /puzzle dissolve | /puzzle stop | /puzzle open".to_owned(),
     }
 }

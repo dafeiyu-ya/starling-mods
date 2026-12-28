@@ -1,8 +1,125 @@
 {
-  "parent": "minecraft:block/cube_bottom_top",
+  "parent": "minecraft:block/block",
   "textures": {
-    "top": "particle_puzzle:block/puzzle_projector_top",
-    "bottom": "particle_puzzle:block/puzzle_projector_bottom",
-    "side": "particle_puzzle:block/puzzle_projector_side"
-  }
+    "particle": "particle_puzzle:block/puzzle_projector_side",
+    "base_top": "particle_puzzle:block/puzzle_projector_top",
+    "base_side": "particle_puzzle:block/puzzle_projector_side",
+    "base_bottom": "particle_puzzle:block/puzzle_projector_bottom",
+    "core": "particle_puzzle:block/puzzle_projector_core"
+  },
+  "elements": [
+    {
+      "name": "base_plinth",
+      "from": [0, 0, 0],
+      "to": [16, 4, 16],
+      "faces": {
+        "down":  { "uv": [0, 0, 16, 16], "texture": "#base_bottom", "cullface": "down" },
+        "up":    { "uv": [0, 0, 16, 16], "texture": "#base_bottom" },
+        "north": { "uv": [0, 12, 16, 16], "texture": "#base_side" },
+        "south": { "uv": [0, 12, 16, 16], "texture": "#base_side" },
+        "west":  { "uv": [0, 12, 16, 16], "texture": "#base_side" },
+        "east":  { "uv": [0, 12, 16, 16], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "energy_collar",
+      "from": [2, 4, 2],
+      "to": [14, 7, 14],
+      "faces": {
+        "up":    { "uv": [2, 2, 14, 14], "texture": "#base_bottom" },
+        "north": { "uv": [2, 6, 14, 9], "texture": "#base_side" },
+        "south": { "uv": [2, 6, 14, 9], "texture": "#base_side" },
+        "west":  { "uv": [2, 6, 14, 9], "texture": "#base_side" },
+        "east":  { "uv": [2, 6, 14, 9], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "pillar_nw",
+      "from": [1, 4, 1],
+      "to": [4, 14, 4],
+      "faces": {
+        "up":    { "uv": [0, 0, 3, 3], "texture": "#base_bottom" },
+        "north": { "uv": [0, 2, 3, 12], "texture": "#base_side" },
+        "south": { "uv": [0, 2, 3, 12], "texture": "#base_side" },
+        "west":  { "uv": [0, 2, 3, 12], "texture": "#base_side" },
+        "east":  { "uv": [0, 2, 3, 12], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "pillar_ne",
+      "from": [12, 4, 1],
+      "to": [15, 14, 4],
+      "faces": {
+        "up":    { "uv": [13, 0, 16, 3], "texture": "#base_bottom" },
+        "north": { "uv": [13, 2, 16, 12], "texture": "#base_side" },
+        "south": { "uv": [13, 2, 16, 12], "texture": "#base_side" },
+        "west":  { "uv": [13, 2, 16, 12], "texture": "#base_side" },
+        "east":  { "uv": [13, 2, 16, 12], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "pillar_sw",
+      "from": [1, 4, 12],
+      "to": [4, 14, 15],
+      "faces": {
+        "up":    { "uv": [0, 13, 3, 16], "texture": "#base_bottom" },
+        "north": { "uv": [0, 2, 3, 12], "texture": "#base_side" },
+        "south": { "uv": [0, 2, 3, 12], "texture": "#base_side" },
+        "west":  { "uv": [0, 2, 3, 12], "texture": "#base_side" },
+        "east":  { "uv": [0, 2, 3, 12], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "pillar_se",
+      "from": [12, 4, 12],
+      "to": [15, 14, 15],
+      "faces": {
+        "up":    { "uv": [13, 13, 16, 16], "texture": "#base_bottom" },
+        "north": { "uv": [13, 2, 16, 12], "texture": "#base_side" },
+        "south": { "uv": [13, 2, 16, 12], "texture": "#base_side" },
+        "west":  { "uv": [13, 2, 16, 12], "texture": "#base_side" },
+        "east":  { "uv": [13, 2, 16, 12], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "crystal_core",
+      "from": [5, 7, 5],
+      "to": [11, 13, 11],
+      "shade": false,
+      "faces": {
+        "down":  { "uv": [2, 2, 14, 14], "texture": "#core" },
+        "up":    { "uv": [2, 2, 14, 14], "texture": "#core" },
+        "north": { "uv": [2, 2, 14, 14], "texture": "#core" },
+        "south": { "uv": [2, 2, 14, 14], "texture": "#core" },
+        "west":  { "uv": [2, 2, 14, 14], "texture": "#core" },
+        "east":  { "uv": [2, 2, 14, 14], "texture": "#core" }
+      }
+    },
+    {
+      "name": "emitter_ring",
+      "from": [2, 13, 2],
+      "to": [14, 15, 14],
+      "faces": {
+        "down":  { "uv": [2, 2, 14, 14], "texture": "#base_bottom" },
+        "up":    { "uv": [0, 0, 16, 16], "texture": "#base_top" },
+        "north": { "uv": [2, 0, 14, 2], "texture": "#base_side" },
+        "south": { "uv": [2, 0, 14, 2], "texture": "#base_side" },
+        "west":  { "uv": [2, 0, 14, 2], "texture": "#base_side" },
+        "east":  { "uv": [2, 0, 14, 2], "texture": "#base_side" }
+      }
+    },
+    {
+      "name": "emitter_lens",
+      "from": [5, 15, 5],
+      "to": [11, 16, 11],
+      "shade": false,
+      "faces": {
+        "up":    { "uv": [4, 4, 12, 12], "texture": "#base_top" },
+        "north": { "uv": [4, 4, 12, 6], "texture": "#core" },
+        "south": { "uv": [4, 4, 12, 6], "texture": "#core" },
+        "west":  { "uv": [4, 4, 12, 6], "texture": "#core" },
+        "east":  { "uv": [4, 4, 12, 6], "texture": "#core" }
+      }
+    }
+  ]
 }

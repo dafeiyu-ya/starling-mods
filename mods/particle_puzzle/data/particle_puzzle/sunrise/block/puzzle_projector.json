@@ -2,6 +2,7 @@
   "template": "minecraft:lodestone",
   "properties": {
     "hardness": 2.5,
-    "light": 11
+    "light": 13,
+    "occludes": false
   }
 }
