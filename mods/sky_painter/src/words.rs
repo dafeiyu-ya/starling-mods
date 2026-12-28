@@ -682,7 +682,7 @@ fn apply_entity_effect(
     };
     let is_undead = ent
         .kind(host)
-        .and_then(|k| host.entity_type_key_id(k))
+        .and_then(|k| k.id(host))
         .is_some_and(|name| is_undead_id(name.as_str()));
 
     match word {
@@ -748,14 +748,7 @@ fn add_mob_effect(
     amplifier: i32,
 ) {
     if let Some(key) = host.effect_key(id) {
-        let eff = ActiveEffect {
-            id: key,
-            duration,
-            amplifier,
-            ambient: false,
-            visible: true,
-            show_icon: true,
-        };
+        let eff = ActiveEffect::new(key, duration, amplifier, false, true, true);
         let _ = living.add_effect(host, &eff);
     }
 }
@@ -767,7 +760,7 @@ fn find_ground_y(host: &dyn ServerHost, level: LevelRef, pos: [f64; 3]) -> [f64;
     for dy in 0..=14 {
         let y = by - dy;
         if let Some(state) = level.block_state(host, [bx, y, bz])
-            && let Some(id) = host.block_key_id(state.block())
+            && let Some(id) = state.block().id(host)
             && !is_air_id(id)
         {
             return [pos[0], f64::from(y + 1), pos[2]];
@@ -812,7 +805,7 @@ fn apply_kill_terrain(
                 let Some(state) = level.block_state(host, p) else {
                     continue;
                 };
-                let Some(id) = host.block_key_id(state.block()).map(str::to_owned) else {
+                let Some(id) = state.block().id(host).map(str::to_owned) else {
                     continue;
                 };
                 if is_air_id(&id) || is_protected_block(&id) {
@@ -869,11 +862,11 @@ fn apply_fire_terrain(host: &mut dyn ServerHost, level: LevelRef, center: [f64; 
                 let below = [cx + dx, cy + dy - 1, cz + dz];
                 let is_p_air = level
                     .block_state(host, p)
-                    .and_then(|s| host.block_key_id(s.block()))
+                    .and_then(|s| s.block().id(host))
                     .is_some_and(is_air_id);
                 let is_below_solid = level
                     .block_state(host, below)
-                    .and_then(|s| host.block_key_id(s.block()))
+                    .and_then(|s| s.block().id(host))
                     .is_some_and(|id| {
                         !is_air_id(id) && !is_liquid_id(id) && !is_foliage_or_soft_plant(id)
                     });
