@@ -40,8 +40,8 @@ impl ActiveMusic {
         match self {
             Self::Vanilla(sound) => {
                 // Smooth 1-second fade out when stopping vanilla music discs.
-                if !host.sound_fade(sound, 0.0, 20) {
-                    let _ = host.sound_stop(sound);
+                if !sound.fade(host, 0.0, 20) {
+                    let _ = sound.stop(host);
                 }
             }
             Self::Stream(stream) => {
