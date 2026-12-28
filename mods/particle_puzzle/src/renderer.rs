@@ -688,27 +688,24 @@ impl RenderState {
             let _ = draw.quads(&self.fallback_quads);
         }
 
-        // 3. Glowing 3D floating sky subtitle (character-by-character reveal + smooth upward glide!)
+        // 3. Glowing 3D floating sky subtitle (follows canvas 3D sway & breath in perfect unison!)
         if let Some((line, alpha, rise)) = show.active_subtitle() {
             let text = Text::literal(&line);
             let width_px = draw.text_width(&text).max(1.0);
             let total_w = show.cell_w * f32::from(show.puzzle.cols);
             let total_h = show.cell_h * f32::from(show.puzzle.rows);
             let breath = show.canvas_breath_offset();
+            let (r, u, f) = show.completed_sway_axes();
             let glide_down = (1.0 - rise) * 0.65;
             let sub_offset_down = total_h * 0.5 + (total_h * 0.14).clamp(1.2, 2.8) + glide_down;
             let origin = [
-                show.canvas_center[0] - f64::from(show.up_axis[0] * sub_offset_down),
-                show.canvas_center[1] - f64::from(show.up_axis[1] * sub_offset_down)
-                    + f64::from(breath),
-                show.canvas_center[2] - f64::from(show.up_axis[2] * sub_offset_down),
+                show.canvas_center[0] - f64::from(u[0] * sub_offset_down),
+                show.canvas_center[1] - f64::from(u[1] * sub_offset_down) + f64::from(breath),
+                show.canvas_center[2] - f64::from(u[2] * sub_offset_down),
             ];
             let ideal_scale = (show.cell_w * 0.040).clamp(0.09, 0.24);
             let max_world_w = (total_w * 0.94).max(4.0);
             let scale = ideal_scale.min(max_world_w / width_px).max(0.042);
-            let r = show.right_axis;
-            let u = show.up_axis;
-            let f = show.forward_axis;
             let pose = [
                 r[0] * scale,
                 -u[0] * scale,
@@ -976,47 +973,73 @@ fn push_piece_quad_vertices(
     let cz = pose.center[2] - cam[2];
 
     let [u0, v0, u1, v1] = uv;
-    let color = [
-        rgb_gain,
-        rgb_gain,
-        rgb_gain,
-        (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
-    ];
-    let verts: [([f32; 3], [f32; 2]); 4] = [
-        (
-            [
-                (cx - rx + ux) as f32,
-                (cy - ry + uy) as f32,
-                (cz - rz + uz) as f32,
-            ],
-            [u0, v0],
-        ),
-        (
-            [
-                (cx - rx - ux) as f32,
-                (cy - ry - uy) as f32,
-                (cz - rz - uz) as f32,
-            ],
-            [u0, v1],
-        ),
-        (
-            [
-                (cx + rx - ux) as f32,
-                (cy + ry - uy) as f32,
-                (cz + rz - uz) as f32,
-            ],
-            [u1, v1],
-        ),
-        (
-            [
-                (cx + rx + ux) as f32,
-                (cy + ry + uy) as f32,
-                (cz + rz + uz) as f32,
-            ],
-            [u1, v0],
-        ),
-    ];
-    push_quad_bytes(buf, verts, color);
+    let alpha_u8 = (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let make_verts = |ox: f64, oy: f64, oz: f64| -> [([f32; 3], [f32; 2]); 4] {
+        let bx = cx + ox;
+        let by = cy + oy;
+        let bz = cz + oz;
+        [
+            (
+                [
+                    (bx - rx + ux) as f32,
+                    (by - ry + uy) as f32,
+                    (bz - rz + uz) as f32,
+                ],
+                [u0, v0],
+            ),
+            (
+                [
+                    (bx - rx - ux) as f32,
+                    (by - ry - uy) as f32,
+                    (bz - rz - uz) as f32,
+                ],
+                [u0, v1],
+            ),
+            (
+                [
+                    (bx + rx - ux) as f32,
+                    (by + ry - uy) as f32,
+                    (bz + rz - uz) as f32,
+                ],
+                [u1, v1],
+            ),
+            (
+                [
+                    (bx + rx + ux) as f32,
+                    (by + ry + uy) as f32,
+                    (bz + rz + uz) as f32,
+                ],
+                [u1, v0],
+            ),
+        ]
+    };
+
+    // 3D extruded translucent holographic crystal thickness behind floating/flying pieces!
+    if pose.depth_thickness > 0.015 {
+        let nx = f64::from(pose.normal_axis[0] * pose.depth_thickness);
+        let ny = f64::from(pose.normal_axis[1] * pose.depth_thickness);
+        let nz = f64::from(pose.normal_axis[2] * pose.depth_thickness);
+        let back_r = ((u16::from(rgb_gain) * 140) / 255) as u8;
+        let back_g = ((u16::from(rgb_gain) * 125) / 255) as u8;
+        let back_b = ((u16::from(rgb_gain) * 185) / 255) as u8;
+        let back_a1 = ((u16::from(alpha_u8) * 120) / 255) as u8;
+        let back_a2 = ((u16::from(alpha_u8) * 165) / 255) as u8;
+        if back_a1 > 6 {
+            push_quad_bytes(
+                buf,
+                make_verts(nx, ny, nz),
+                [back_r, back_g, back_b, back_a1],
+            );
+            push_quad_bytes(
+                buf,
+                make_verts(nx * 0.52, ny * 0.52, nz * 0.52),
+                [back_r, back_g, back_b, back_a2],
+            );
+        }
+    }
+
+    let verts = make_verts(0.0, 0.0, 0.0);
+    push_quad_bytes(buf, verts, [rgb_gain, rgb_gain, rgb_gain, alpha_u8]);
 
     if pose.flash > 0.05 {
         let glow_a = ((pose.flash * pose.alpha).clamp(0.0, 0.50) * 120.0).round() as u8;

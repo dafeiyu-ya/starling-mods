@@ -1,7 +1,7 @@
 id = "particle_puzzle"
 name = "粒子拼图投影仪 (Particle Puzzle)"
-version = "0.6.0"
-description = "3D 粒子拼图投影仪：新增手持「星辰指挥棒」远程遥控、相册连播丝滑谢幕转场、自定义音乐循环与淡入淡出、开场星图轮廓/地面点火火花/成画高光扫光、投影仪呼应图片主题微光、随机 1~3 发烟花错位拼合与光影防过曝。"
+version = "0.6.1"
+description = "3D 粒子拼图投影仪：真 3D 前后纵深空间烟花齐射与错位拼合、拼图块 3D 水晶厚边背层、3D 弧线飞行流光拖尾、远近双层景深夜空孔明灯与礼花、成画 3D 轻柔摇曳、星辰指挥棒远程遥控与光影防过曝。"
 authors = ["dafeiyu-ya"]
 license = "PolyForm Shield 1.0.0"
 side = "both"

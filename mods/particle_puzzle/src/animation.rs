@@ -72,6 +72,8 @@ struct PieceTrack {
     burst_cued: bool,
     snapped: bool,
     launch_arc: [f32; 3],
+    /// 3D lateral + vertical curve offset during the piece's swooping flight into its canvas slot!
+    fly_arc: [f32; 3],
     /// Per-sample explosion/swirl vector: in Firework mode, outward burst velocity from `burst_pos`;
     /// in Beam mode, spiral offset around `stage_pos`.
     particle_seeds: Vec<[f32; 3]>,
@@ -114,10 +116,13 @@ pub struct PiecePose {
     pub center: [f64; 3],
     pub right_axis: [f32; 3],
     pub up_axis: [f32; 3],
+    pub normal_axis: [f32; 3],
     pub half_w: f32,
     pub half_h: f32,
     pub alpha: f32,
     pub flash: f32,
+    /// 3D extruded crystal slab thickness while floating/flying (retracts smoothly to 0 on lock-in).
+    pub depth_thickness: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -302,8 +307,8 @@ impl ActiveShow {
         } else {
             (total_dur * 0.13).clamp(1.65, 2.45)
         };
-        let hover_beat = 0.24_f32;
-        let fly_len = (total_dur * 0.08).clamp(0.70, 1.15);
+        let hover_beat = 0.28_f32;
+        let fly_len = (total_dur * 0.105).clamp(0.95, 1.48);
         let stagger_span = (total_dur - launch_len - coalesce_len - hover_beat - fly_len).max(3.6);
 
         let firework_palette = [
@@ -337,36 +342,66 @@ impl ActiveShow {
                 let t_fly_end = t_fly_start + fly_len;
                 max_end = max_end.max(t_fly_end);
 
-                // Stage each piece right in front of its OWN staggered jigsaw slot (subtle 3D
-                // depth pop-out + gentle float tilt) so fireworks detonate at missing sky slots
-                // and build an iconic scattered interlocking jigsaw mosaic!
-                let jitter_r = (next_f32(&mut rng) - 0.5) * cell_w * 0.35;
-                let jitter_u = (next_f32(&mut rng) - 0.5) * cell_h * 0.35;
-                let depth_pop = -1.8 - next_f32(&mut rng) * 2.4;
+                // True 3D volumetric staging across 3 distinct depth zones so every 1–3 salvo
+                // showcases unmistakable foreground close-up, deep starry background, and wide
+                // lateral wing parallax — NEVER squashed onto a flat plane in front of the canvas!
+                let zone = (s_idx + k) % 3;
+                let (off_r, off_u, off_f) = match zone {
+                    0 => {
+                        // Foreground close-up (5.5..9.5 blocks closer to the viewer, dramatic parallax!)
+                        let r = target_right * 0.85 + (next_f32(&mut rng) - 0.5) * total_w * 0.36;
+                        let u =
+                            target_up * 0.90 + (next_f32(&mut rng) - 0.30) * total_h * 0.35 + 1.4;
+                        let f = -(5.5 + next_f32(&mut rng) * 4.0);
+                        (r, u, f)
+                    }
+                    1 => {
+                        // Deep starry background (4.5..9.0 blocks BEHIND the canvas plane!)
+                        let r = target_right * 1.30 + (next_f32(&mut rng) - 0.5) * total_w * 0.40;
+                        let u =
+                            target_up * 1.20 + (next_f32(&mut rng) - 0.35) * total_h * 0.40 + 1.8;
+                        let f = 4.5 + next_f32(&mut rng) * 4.5;
+                        (r, u, f)
+                    }
+                    _ => {
+                        // Wide dramatic lateral flank (sweeps inward along a curved 3D bank!)
+                        let flank = if target_right >= 0.0 { 1.0 } else { -1.0 };
+                        let r =
+                            target_right + flank * (total_w * (0.32 + next_f32(&mut rng) * 0.26));
+                        let u = target_up + (next_f32(&mut rng) - 0.4) * total_h * 0.45 + 1.2;
+                        let f = (next_f32(&mut rng) - 0.5) * 6.0;
+                        (r, u, f)
+                    }
+                };
                 let stage_pos = [
                     canvas_center[0]
                         + f64::from(
-                            right_axis[0] * (target_right + jitter_r)
-                                + up_axis[0] * (target_up + jitter_u)
-                                + forward_axis[0] * depth_pop,
+                            right_axis[0] * off_r + up_axis[0] * off_u + forward_axis[0] * off_f,
                         ),
                     canvas_center[1]
                         + f64::from(
-                            right_axis[1] * (target_right + jitter_r)
-                                + up_axis[1] * (target_up + jitter_u)
-                                + forward_axis[1] * depth_pop,
+                            right_axis[1] * off_r + up_axis[1] * off_u + forward_axis[1] * off_f,
                         ),
                     canvas_center[2]
                         + f64::from(
-                            right_axis[2] * (target_right + jitter_r)
-                                + up_axis[2] * (target_up + jitter_u)
-                                + forward_axis[2] * depth_pop,
+                            right_axis[2] * off_r + up_axis[2] * off_u + forward_axis[2] * off_f,
                         ),
                 ];
+                // Noticeable 3D perspective yaw/pitch/roll so rotating pieces show real 3D depth!
+                let yaw_sign = if off_r >= target_right { -1.0 } else { 1.0 };
                 let stage_rot = [
-                    (next_f32(&mut rng) - 0.5) * 0.22,
-                    (next_f32(&mut rng) - 0.5) * 0.34,
-                    (next_f32(&mut rng) - 0.5) * 0.22,
+                    (next_f32(&mut rng) - 0.5) * 0.72,
+                    yaw_sign * (0.34 + next_f32(&mut rng) * 0.38),
+                    (next_f32(&mut rng) - 0.5) * 0.62,
+                ];
+
+                // Sweeping 3D curved flight arc from `stage_pos` -> final canvas slot
+                let fly_side = (next_f32(&mut rng) - 0.5) * 4.2;
+                let fly_up = 1.4 + next_f32(&mut rng) * 2.4;
+                let fly_arc = [
+                    right_axis[0] * fly_side + up_axis[0] * fly_up,
+                    right_axis[1] * fly_side + up_axis[1] * fly_up,
+                    right_axis[2] * fly_side + up_axis[2] * fly_up,
                 ];
 
                 // Distinct ground launch sectors around the player/projector for each rocket in the salvo!
@@ -435,6 +470,7 @@ impl ActiveShow {
                     burst_cued: false,
                     snapped: false,
                     launch_arc,
+                    fly_arc,
                     particle_seeds,
                 });
             }
@@ -554,6 +590,27 @@ impl ActiveShow {
         (since * 1.15).sin() * 0.28 * smooth
     }
 
+    /// Ultra-gentle 3D floating sway basis `(right, up, forward)` once completed (`±2.8°` yaw, `±1.6°` pitch)
+    /// so the finished sky painting feels suspended in true 3D space from every viewing angle!
+    pub fn completed_sway_axes(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        if self.phase != ShowPhase::Completed {
+            return (self.right_axis, self.up_axis, self.forward_axis);
+        }
+        let since = (self.elapsed - self.completed_at).max(0.0);
+        let ramp = (since / 2.0).clamp(0.0, 1.0);
+        let smooth = ramp * ramp * (3.0 - 2.0 * ramp);
+        let pitch = (since * 0.42 + 1.1).sin() * 0.028 * smooth;
+        let yaw = (since * 0.56).sin() * 0.048 * smooth;
+        rotate_basis(
+            self.right_axis,
+            self.up_axis,
+            self.forward_axis,
+            pitch,
+            yaw,
+            0.0,
+        )
+    }
+
     pub fn full_canvas_pose(&self) -> Option<FullCanvasPose> {
         let mut alpha = self.seamless_blend();
         if self.phase == ShowPhase::Dissolving {
@@ -568,14 +625,15 @@ impl ActiveShow {
             return None;
         }
         let breath = self.canvas_breath_offset();
+        let (r_ax, u_ax, _) = self.completed_sway_axes();
         Some(FullCanvasPose {
             center: [
                 self.canvas_center[0],
                 self.canvas_center[1] + f64::from(breath),
                 self.canvas_center[2],
             ],
-            right_axis: self.right_axis,
-            up_axis: self.up_axis,
+            right_axis: r_ax,
+            up_axis: u_ax,
             half_w: self.cell_w * f32::from(self.puzzle.cols) * 0.5,
             half_h: self.cell_h * f32::from(self.puzzle.rows) * 0.5,
             alpha,
@@ -858,6 +916,47 @@ impl ActiveShow {
                     track.target_up,
                 );
                 snap_events.push((target, accent));
+            }
+
+            // Sweeping 3D comet ribbons trailing from the corners of gliding pieces!
+            if emit_beam
+                && self.phase != ShowPhase::Dissolving
+                && self.elapsed >= track.t_fly_start
+                && self.elapsed < track.t_fly_end
+            {
+                let pose = compute_track_pose(
+                    track,
+                    self.elapsed,
+                    self.canvas_center,
+                    self.right_axis,
+                    self.up_axis,
+                    self.forward_axis,
+                    self.cell_w,
+                    self.cell_h,
+                );
+                let next_pose = compute_track_pose(
+                    track,
+                    (self.elapsed + 0.04).min(track.t_fly_end),
+                    self.canvas_center,
+                    self.right_axis,
+                    self.up_axis,
+                    self.forward_axis,
+                    self.cell_w,
+                    self.cell_h,
+                );
+                let vx = ((next_pose.center[0] - pose.center[0]) / 0.04) as f32;
+                let vy = ((next_pose.center[1] - pose.center[1]) / 0.04) as f32;
+                let vz = ((next_pose.center[2] - pose.center[2]) / 0.04) as f32;
+                let hw = pose.half_w * 0.62;
+                let hh = pose.half_h * 0.62;
+                for &(sx, sy) in &[(-hw, -hh), (hw, hh)] {
+                    let pt = [
+                        pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy),
+                        pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy),
+                        pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy),
+                    ];
+                    directed_pulses.push((pt, [vx * 0.65, vy * 0.65, vz * 0.65], accent));
+                }
             }
 
             // Delicate golden starlight droplets beneath gliding pieces
@@ -1191,8 +1290,13 @@ impl ActiveShow {
         } else {
             1.0
         };
-        let offset_r = side * (total_w * 0.62 + next_f32(&mut self.rng) * (total_w * 0.42));
-        let offset_f = 2.5 + next_f32(&mut self.rng) * 6.5;
+        let offset_r = side * (total_w * 0.58 + next_f32(&mut self.rng) * (total_w * 0.48));
+        // Alternate between mid-foreground flanks and deep starry background for theatrical 3D sky depth!
+        let offset_f = if next_f32(&mut self.rng) < 0.38 {
+            -2.0 - next_f32(&mut self.rng) * 5.0
+        } else {
+            6.0 + next_f32(&mut self.rng) * 12.0
+        };
         let launch_pos = [
             self.canvas_center[0]
                 + f64::from(self.right_axis[0] * offset_r + self.forward_axis[0] * offset_f),
@@ -1278,12 +1382,27 @@ impl ActiveShow {
     fn spawn_lantern(&mut self, pre_warm: bool) {
         let total_w = self.cell_w * f32::from(self.puzzle.cols);
         let total_h = self.cell_h * f32::from(self.puzzle.rows);
-        let offset_r = (next_f32(&mut self.rng) - 0.5) * total_w * 2.2;
-        let offset_f = (next_f32(&mut self.rng) - 0.35) * 15.0;
-        let start_y = if pre_warm {
-            self.canvas_center[1] + f64::from((next_f32(&mut self.rng) - 0.5) * total_h * 1.4)
+        // Dual-depth night sky theater: 38% close warm foreground lanterns, 62% deep starry horizon lanterns!
+        let foreground = next_f32(&mut self.rng) < 0.38;
+        let offset_r = if foreground {
+            let side = if next_f32(&mut self.rng) < 0.5 {
+                -1.0
+            } else {
+                1.0
+            };
+            side * (total_w * 0.35 + next_f32(&mut self.rng) * total_w * 0.65)
         } else {
-            self.canvas_center[1] - f64::from(total_h * 0.85)
+            (next_f32(&mut self.rng) - 0.5) * total_w * 2.6
+        };
+        let offset_f = if foreground {
+            -(4.5 + next_f32(&mut self.rng) * 6.5)
+        } else {
+            6.0 + next_f32(&mut self.rng) * 14.0
+        };
+        let start_y = if pre_warm {
+            self.canvas_center[1] + f64::from((next_f32(&mut self.rng) - 0.5) * total_h * 1.5)
+        } else {
+            self.canvas_center[1] - f64::from(total_h * 0.9)
         };
         let pos = [
             self.canvas_center[0]
@@ -1293,9 +1412,14 @@ impl ActiveShow {
                 + f64::from(self.right_axis[2] * offset_r + self.forward_axis[2] * offset_f),
         ];
         let max_age = 12.0 + next_f32(&mut self.rng) * 9.0;
+        let size = if foreground {
+            0.54 + next_f32(&mut self.rng) * 0.24
+        } else {
+            0.34 + next_f32(&mut self.rng) * 0.18
+        };
         self.particles.push(LiveParticle {
             pos,
-            vel: [0.0, 0.62 + next_f32(&mut self.rng) * 0.52, 0.0],
+            vel: [0.0, 0.58 + next_f32(&mut self.rng) * 0.52, 0.0],
             gravity: 0.0,
             drag: 1.0,
             age: if pre_warm {
@@ -1304,7 +1428,7 @@ impl ActiveShow {
                 0.0
             },
             max_age,
-            size: 0.44 + next_f32(&mut self.rng) * 0.22,
+            size,
             rgb: 0xFF_8C3A,
             kind: ParticleKind::Lantern,
         });
@@ -1484,22 +1608,29 @@ impl ActiveShow {
                 .collect();
         }
         let mut out = Vec::with_capacity(self.tracks.len());
+        let (sway_r, sway_u, sway_f) = self.completed_sway_axes();
+        let breath = self.canvas_breath_offset();
         for tr in &self.tracks {
             if self.elapsed < tr.t_burst {
                 continue;
             }
+            let (r_ax, u_ax, f_ax) = if self.phase == ShowPhase::Completed {
+                (sway_r, sway_u, sway_f)
+            } else {
+                (self.right_axis, self.up_axis, self.forward_axis)
+            };
             let mut pose = compute_track_pose(
                 tr,
                 self.elapsed,
                 self.canvas_center,
-                self.right_axis,
-                self.up_axis,
-                self.forward_axis,
+                r_ax,
+                u_ax,
+                f_ax,
                 self.cell_w,
                 self.cell_h,
             );
             if self.phase == ShowPhase::Completed {
-                pose.center[1] += f64::from(self.canvas_breath_offset());
+                pose.center[1] += f64::from(breath);
             }
             pose.alpha *= global_alpha;
             if pose.alpha > 0.01 {
@@ -1756,10 +1887,7 @@ fn compute_track_pose(
         tr.target_up,
     );
 
-    let (center, rot, alpha, scale, flash) = if elapsed < tr.t_coalesce_end {
-        // TRUE particle coalescence: solid piece stays completely invisible (alpha = 0) while the
-        // ~170 glowing particles assemble into the jigsaw silhouette, then crystallizes crisply
-        // ONLY in the final 18% (`0.82..1.00`) as the particles lock in!
+    let (center, rot, alpha, scale, flash, depth_thickness) = if elapsed < tr.t_coalesce_end {
         let t = ((elapsed - tr.t_burst) / (tr.t_coalesce_end - tr.t_burst)).clamp(0.0, 1.0);
         let alpha = ((t - 0.80) / 0.20).clamp(0.0, 1.0);
         let flash = if t >= 0.78 {
@@ -1767,48 +1895,64 @@ fn compute_track_pose(
         } else {
             0.0
         };
-        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.20;
+        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.24;
+        let spin = (elapsed - tr.t_burst) * 0.16;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
-        (c, tr.stage_rot, alpha, 0.96 + 0.04 * alpha, flash)
+        let r = [tr.stage_rot[0], tr.stage_rot[1] + spin, tr.stage_rot[2]];
+        (c, r, alpha, 0.96 + 0.04 * alpha, flash, 0.24)
     } else if elapsed < tr.t_fly_start {
-        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.20;
+        let bob = (elapsed * 1.7 + tr.piece_idx as f32).sin() * 0.24;
+        let spin = (elapsed - tr.t_burst) * 0.16;
         let mut c = tr.stage_pos;
         c[1] += f64::from(bob);
-        (c, tr.stage_rot, 1.0, 1.0, 0.16)
+        let r = [tr.stage_rot[0], tr.stage_rot[1] + spin, tr.stage_rot[2]];
+        (c, r, 1.0, 1.0, 0.16, 0.24)
     } else if elapsed < tr.t_fly_end {
-        // Smooth continuous S-curve glide straight into its exact final canvas slot!
+        // True 3D curved Bezier swoop from foreground/background/flank into final canvas slot!
         let u = ((elapsed - tr.t_fly_start) / (tr.t_fly_end - tr.t_fly_start)).clamp(0.0, 1.0);
         let e = ease_in_out_cubic(u);
-        let arc_h = (u * std::f32::consts::PI).sin() * 1.1;
+        let arc_s = (u * std::f32::consts::PI).sin();
         let c = [
-            tr.stage_pos[0] + (target[0] - tr.stage_pos[0]) * f64::from(e),
-            tr.stage_pos[1] + (target[1] - tr.stage_pos[1]) * f64::from(e) + f64::from(arc_h),
-            tr.stage_pos[2] + (target[2] - tr.stage_pos[2]) * f64::from(e),
+            tr.stage_pos[0]
+                + (target[0] - tr.stage_pos[0]) * f64::from(e)
+                + f64::from(tr.fly_arc[0] * arc_s),
+            tr.stage_pos[1]
+                + (target[1] - tr.stage_pos[1]) * f64::from(e)
+                + f64::from(tr.fly_arc[1] * arc_s),
+            tr.stage_pos[2]
+                + (target[2] - tr.stage_pos[2]) * f64::from(e)
+                + f64::from(tr.fly_arc[2] * arc_s),
         ];
         let rem = 1.0 - e;
+        let spin_end = (tr.t_fly_start - tr.t_burst) * 0.16;
         let r = [
             tr.stage_rot[0] * rem,
-            tr.stage_rot[1] * rem,
+            (tr.stage_rot[1] + spin_end) * rem,
             tr.stage_rot[2] * rem,
         ];
-        (c, r, 1.0, 1.0, 0.10 * (1.0 - u))
+        (c, r, 1.0, 1.0, 0.12 * (1.0 - u), 0.24 * (1.0 - e * 0.5))
     } else {
-        let snap_flash = (1.0 - (elapsed - tr.t_fly_end) / 0.38).clamp(0.0, 1.0) * 0.42;
-        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash)
+        let since = (elapsed - tr.t_fly_end).max(0.0);
+        let snap_flash = (1.0 - since / 0.38).clamp(0.0, 1.0) * 0.42;
+        let retract = (1.0 - since / 0.55).clamp(0.0, 1.0) * 0.12;
+        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash, retract)
     };
 
-    let (right_axis, up_axis) = rotate_basis(base_right, base_up, base_fwd, rot[0], rot[1], rot[2]);
+    let (right_axis, up_axis, normal_axis) =
+        rotate_basis(base_right, base_up, base_fwd, rot[0], rot[1], rot[2]);
     let pad_scale = (1.0 + 2.0 * PIECE_PAD) * 0.5 * scale;
     PiecePose {
         piece_idx: tr.piece_idx,
         center,
         right_axis,
         up_axis,
+        normal_axis,
         half_w: cell_w * pad_scale,
         half_h: cell_h * pad_scale,
         alpha,
         flash,
+        depth_thickness,
     }
 }
 
@@ -1819,12 +1963,13 @@ fn rotate_basis(
     pitch: f32,
     yaw: f32,
     roll: f32,
-) -> ([f32; 3], [f32; 3]) {
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let (sr, cr) = roll.sin_cos();
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
     let lx = [cy * cr + sy * sp * sr, cp * sr, -sy * cr + cy * sp * sr];
     let ly = [-cy * sr + sy * sp * cr, cp * cr, sy * sr + cy * sp * cr];
+    let lz = [sy * cp, -sp, cy * cp];
     let map = |v: [f32; 3]| -> [f32; 3] {
         [
             r[0] * v[0] + u[0] * v[1] + f[0] * v[2],
@@ -1832,7 +1977,7 @@ fn rotate_basis(
             r[2] * v[0] + u[2] * v[1] + f[2] * v[2],
         ]
     };
-    (map(lx), map(ly))
+    (map(lx), map(ly), map(lz))
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
