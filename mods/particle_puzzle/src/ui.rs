@@ -1,7 +1,8 @@
-//! Upgraded Chinese settings screen for the Particle Puzzle Projector (`v0.2.0`):
-//! - Background panel, framed preview thumbnail, centered titles & tips render in
-//!   `screen_render_background` (strictly UNDER buttons so widgets stay crisp and bright!).
-//! - Live thumbnail preview of the selected photo + custom music & SFX selectors.
+//! Clean, uncluttered 3-tab Chinese settings screen for the Particle Puzzle Projector (`v0.2.1`):
+//! - Tab 1 (素材与音乐): Image selector, Music selector, SFX toggle & Refresh
+//! - Tab 2 (空间与网格): Grid, Tilt, Width, Height, Distance & Facing
+//! - Tab 3 (演出与特效): Duration, Fireworks/Lanterns, Seamless Finish & Auto-Dissolve
+//! - Live thumbnail preview on top-left; every button updates immediately via clean screen refresh.
 
 use crate::config::{ImageEntry, MusicEntry, ProjectorConfig};
 use crate::renderer::PREVIEW_TEX_ID;
@@ -12,11 +13,20 @@ use mod_api::{
     TextAlign, TextLayoutSpec,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Media,
+    Space,
+    Effects,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EditingSession {
     pub dimension: String,
     pub pos: [i32; 3],
     pub config: ProjectorConfig,
+    pub tab: SettingsTab,
     pub images: Vec<ImageEntry>,
     pub musics: Vec<MusicEntry>,
     pub folder_hint: String,
@@ -82,27 +92,36 @@ struct PanelLayout {
     w: f32,
     h: f32,
     preview_rect: [f32; 4],
-    right_x: f32,
-    right_w: f32,
+    tab_x: f32,
+    tab_y: f32,
+    tab_w: f32,
+    body_y: f32,
+    footer_y: f32,
 }
 
 fn compute_layout(sw: f32, sh: f32) -> PanelLayout {
-    let w = (sw - 24.0).clamp(300.0, 412.0);
-    let h = 212.0;
+    let w = (sw - 32.0).clamp(296.0, 386.0);
+    let h = 194.0;
     let x0 = ((sw - w) * 0.5).floor();
-    let y0 = ((sh - h) * 0.5).max(14.0).floor();
-    let thumb = 46.0;
-    let preview_rect = [x0, y0 + 28.0, thumb, thumb];
-    let right_x = x0 + thumb + 8.0;
-    let right_w = w - thumb - 8.0;
+    let y0 = ((sh - h) * 0.5).max(16.0).floor();
+    let thumb = 44.0;
+    let preview_rect = [x0, y0 + 2.0, thumb, thumb];
+    let tab_x = x0 + thumb + 10.0;
+    let tab_w = ((w - thumb - 10.0 - 8.0) / 3.0).floor();
+    let tab_y = y0 + 26.0;
+    let body_y = y0 + 58.0;
+    let footer_y = y0 + 154.0;
     PanelLayout {
         x0,
         y0,
         w,
         h,
         preview_rect,
-        right_x,
-        right_w,
+        tab_x,
+        tab_y,
+        tab_w,
+        body_y,
+        footer_y,
     }
 }
 
@@ -113,356 +132,414 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
 
     let lay = compute_layout(event.screen.rect[2], event.screen.rect[3]);
     let row_h = 20.0;
-    let gap = 24.0;
+    let row_gap = 28.0;
 
     let snap = SHARED.lock().map(|s| s.editing.clone()).unwrap_or_default();
     let cfg = snap.config.clone();
+    let active_tab = snap.tab;
 
-    let request_reopen = || {
+    let request_refresh = || {
         if let Ok(mut sh) = SHARED.lock() {
             sh.pending_reopen = true;
         }
     };
 
-    // Row 1 (beside live preview thumbnail): Image selector [◀] [Image] [▶] [刷新]
-    let y1 = lay.y0 + 28.0;
-    let arrow = 22.0;
-    let refresh_w = 38.0;
-    let img_w = (lay.right_w - arrow * 2.0 - refresh_w - 9.0).max(80.0);
-
-    event.widgets.add_button(Button::new(
-        [lay.right_x, y1, arrow, row_h],
-        Text::literal("◀"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.step_image(-1);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.right_x + arrow + 3.0, y1, img_w, row_h],
-        Text::literal(format!("图片：{}", snap.current_image_label())),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.step_image(1);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.right_x + arrow + img_w + 6.0, y1, arrow, row_h],
-        Text::literal("▶"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.step_image(1);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [
-            lay.right_x + arrow * 2.0 + img_w + 9.0,
-            y1,
-            refresh_w,
-            row_h,
-        ],
-        Text::literal("刷新"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                let dir = host.config_dir().to_path_buf();
-                sh.editing.images = crate::config::scan_images(&dir);
-                sh.editing.musics = crate::config::scan_music(&dir);
-                sh.editing.folder_hint = crate::config::primary_puzzle_dir_hint(&dir);
-                sh.editing.preview_dirty = true;
-                let imgs = sh.editing.images.len().saturating_sub(1);
-                let tracks = sh.editing.musics.len().saturating_sub(9);
-                sh.editing.status_line =
-                    format!("已扫描：{imgs} 张自定义图片 · {tracks} 首本地音乐");
-            }
-            request_reopen();
-        },
-    ));
-
-    // Row 2 (beside live preview thumbnail): Music selector [◀] [Music] [▶] [音效:开/关]
-    let y2 = y1 + 26.0;
-    let sfx_w = 56.0;
-    let music_w = (lay.right_w - arrow * 2.0 - sfx_w - 9.0).max(70.0);
-
-    event.widgets.add_button(Button::new(
-        [lay.right_x, y2, arrow, row_h],
-        Text::literal("◀"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.step_music(-1);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.right_x + arrow + 3.0, y2, music_w, row_h],
-        Text::literal(snap.current_music_label()),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.step_music(1);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.right_x + arrow + music_w + 6.0, y2, arrow, row_h],
-        Text::literal("▶"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.step_music(1);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.right_x + arrow * 2.0 + music_w + 9.0, y2, sfx_w, row_h],
-        Text::literal(format!(
-            "音效:{}",
-            if cfg.sound_effects { "开" } else { "关" }
-        )),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.sound_effects = !sh.editing.config.sound_effects;
-                let on = sh.editing.config.sound_effects;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("音效:{}", if on { "开" } else { "关" }));
-            }
-        },
-    ));
-
-    // Row 3 (full width): Grid + Tilt + Width stepper
-    let y3 = lay.y0 + 82.0;
-    let third = ((lay.w - 8.0) / 3.0).floor();
-    let step_btn = 20.0;
-    let step_val = (third - step_btn * 2.0 - 4.0).max(40.0);
-
-    event.widgets.add_button(Button::new(
-        [lay.x0, y3, third, row_h],
-        Text::literal(format!("网格:{}", cfg.grid_label())),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.cycle_grid();
-                let lbl = sh.editing.config.grid_label();
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("网格:{lbl}"));
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.x0 + third + 4.0, y3, third, row_h],
-        Text::literal(format!("仰角:{}", cfg.tilt.label())),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.tilt = sh.editing.config.tilt.next();
-                let lbl = sh.editing.config.tilt.label();
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("仰角:{lbl}"));
-            }
-        },
-    ));
-    let c3 = lay.x0 + (third + 4.0) * 2.0;
-    event.widgets.add_button(Button::new(
-        [c3, y3, step_btn, row_h],
-        Text::literal("-"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.adjust_width(-2.0);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [c3 + step_btn + 2.0, y3, step_val, row_h],
-        Text::literal(format!("宽{:.0}格", cfg.width_blocks)),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.width_blocks = 18.0;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal("宽18格");
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [c3 + step_btn + step_val + 4.0, y3, step_btn, row_h],
-        Text::literal("+"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.adjust_width(2.0);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-
-    // Row 4: Height stepper + Distance stepper + Facing
-    let y4 = y3 + gap;
-    event.widgets.add_button(Button::new(
-        [lay.x0, y4, step_btn, row_h],
-        Text::literal("-"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.adjust_height(-2.0);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.x0 + step_btn + 2.0, y4, step_val, row_h],
-        Text::literal(format!("高{:.0}格", cfg.height_offset)),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.height_offset = 18.0;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal("高18格");
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.x0 + step_btn + step_val + 4.0, y4, step_btn, row_h],
-        Text::literal("+"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.adjust_height(2.0);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-
-    let c2 = lay.x0 + third + 4.0;
-    event.widgets.add_button(Button::new(
-        [c2, y4, step_btn, row_h],
-        Text::literal("-"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.adjust_distance(-2.0);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [c2 + step_btn + 2.0, y4, step_val, row_h],
-        Text::literal(format!("距{:.0}格", cfg.forward_offset)),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.forward_offset = 14.0;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal("距14格");
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [c2 + step_btn + step_val + 4.0, y4, step_btn, row_h],
-        Text::literal("+"),
-        move |_, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.adjust_distance(2.0);
-                sh.save_editing(host.config_dir());
-            }
-            request_reopen();
-        },
-    ));
-
-    event.widgets.add_button(Button::new(
-        [c3, y4, third, row_h],
-        Text::literal(format!("朝向:{}", cfg.facing.label())),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.facing = sh.editing.config.facing.next();
-                let lbl = sh.editing.config.facing.label();
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("朝向:{lbl}"));
-            }
-        },
-    ));
-
-    // Row 5: Duration + Fireworks/Lanterns + Seamless Finish + Auto Dissolve
-    let y5 = y4 + gap;
-    let q = ((lay.w - 12.0) / 4.0).floor();
-    event.widgets.add_button(Button::new(
-        [lay.x0, y5, q, row_h],
-        Text::literal(cfg.duration.label()),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.duration = sh.editing.config.duration.next();
-                let lbl = sh.editing.config.duration.label();
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(lbl);
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.x0 + (q + 4.0), y5, q, row_h],
-        Text::literal(format!(
-            "烟花灯笼:{}",
-            if cfg.fireworks { "开" } else { "关" }
-        )),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.fireworks = !sh.editing.config.fireworks;
-                let on = sh.editing.config.fireworks;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("烟花灯笼:{}", if on { "开" } else { "关" }));
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.x0 + (q + 4.0) * 2.0, y5, q, row_h],
-        Text::literal(format!(
-            "无缝融合:{}",
-            if cfg.seamless_finish { "开" } else { "关" }
-        )),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.seamless_finish = !sh.editing.config.seamless_finish;
-                let on = sh.editing.config.seamless_finish;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(format!("无缝融合:{}", if on { "开" } else { "关" }));
-            }
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        [lay.x0 + (q + 4.0) * 3.0, y5, q, row_h],
-        Text::literal(if cfg.auto_dissolve {
-            "拼完:自动消散"
+    // ---- Top 3 Tab buttons (beside live thumbnail preview) ----
+    let tabs = [
+        (SettingsTab::Media, "素材与音乐"),
+        (SettingsTab::Space, "空间与网格"),
+        (SettingsTab::Effects, "演出与特效"),
+    ];
+    for (idx, (tab, name)) in tabs.into_iter().enumerate() {
+        let tx = lay.tab_x + (lay.tab_w + 4.0) * idx as f32;
+        let label = if active_tab == tab {
+            format!("● {name}")
         } else {
-            "拼完:停留展示"
-        }),
-        move |state, host| {
-            if let Ok(mut sh) = SHARED.lock() {
-                sh.editing.config.auto_dissolve = !sh.editing.config.auto_dissolve;
-                let on = sh.editing.config.auto_dissolve;
-                sh.save_editing(host.config_dir());
-                state.message = Text::literal(if on {
-                    "拼完:自动消散"
-                } else {
-                    "拼完:停留展示"
-                });
-            }
-        },
-    ));
+            name.to_owned()
+        };
+        event.widgets.add_button(Button::new(
+            [tx, lay.tab_y, lay.tab_w, row_h],
+            Text::literal(label),
+            move |_, _| {
+                if let Ok(mut sh) = SHARED.lock() {
+                    if sh.editing.tab != tab {
+                        sh.editing.tab = tab;
+                        sh.pending_reopen = true;
+                    }
+                }
+            },
+        ));
+    }
 
-    // Row 6: Primary action bar [▶ 触发拼图演出] [✦ 消散] [■ 停止] [保存关闭]
-    let y6 = y5 + gap + 6.0;
-    let trigger_w = (lay.w * 0.37).floor();
+    // ---- Active Tab Body (clean, spacious, at most 3 rows per tab!) ----
+    let half_w = ((lay.w - 8.0) * 0.5).floor();
+    let rx = lay.x0 + half_w + 8.0;
+
+    match active_tab {
+        SettingsTab::Media => {
+            let arrow = 26.0;
+            let main_w = (lay.w - arrow * 2.0 - 8.0).max(120.0);
+
+            // Row 1: Image selector
+            let y1 = lay.body_y;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y1, arrow, row_h],
+                Text::literal("◀"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.step_image(-1);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + arrow + 4.0, y1, main_w, row_h],
+                Text::literal(format!("图片：{}", snap.current_image_label())),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.step_image(1);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + arrow + main_w + 8.0, y1, arrow, row_h],
+                Text::literal("▶"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.step_image(1);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+
+            // Row 2: Music selector
+            let y2 = y1 + row_gap;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y2, arrow, row_h],
+                Text::literal("◀"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.step_music(-1);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + arrow + 4.0, y2, main_w, row_h],
+                Text::literal(format!("音乐：{}", snap.current_music_label())),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.step_music(1);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + arrow + main_w + 8.0, y2, arrow, row_h],
+                Text::literal("▶"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.step_music(1);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+
+            // Row 3: SFX toggle + Refresh folders
+            let y3 = y2 + row_gap;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y3, half_w, row_h],
+                Text::literal(format!(
+                    "演出音效：{}",
+                    if cfg.sound_effects {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
+                )),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.sound_effects = !sh.editing.config.sound_effects;
+                        let on = sh.editing.config.sound_effects;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!(
+                            "演出音效：{}",
+                            if on { "开启" } else { "关闭" }
+                        ));
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx, y3, half_w, row_h],
+                Text::literal("↻ 刷新本地图片与音乐"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        let dir = host.config_dir().to_path_buf();
+                        sh.editing.images = crate::config::scan_images(&dir);
+                        sh.editing.musics = crate::config::scan_music(&dir);
+                        sh.editing.folder_hint = crate::config::primary_puzzle_dir_hint(&dir);
+                        sh.editing.preview_dirty = true;
+                        let imgs = sh.editing.images.len().saturating_sub(1);
+                        let tracks = sh.editing.musics.len().saturating_sub(9);
+                        sh.editing.status_line =
+                            format!("已刷新：找到 {imgs} 张自定义图片 · {tracks} 首本地音乐");
+                    }
+                    request_refresh();
+                },
+            ));
+        }
+
+        SettingsTab::Space => {
+            let step = 24.0;
+            let val_w = (half_w - step * 2.0 - 6.0).max(60.0);
+
+            // Row 1: Grid + Tilt
+            let y1 = lay.body_y;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y1, half_w, row_h],
+                Text::literal(format!("拼图网格：{}", cfg.grid_label())),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.cycle_grid();
+                        let lbl = sh.editing.config.grid_label();
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("拼图网格：{lbl}"));
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx, y1, half_w, row_h],
+                Text::literal(format!("画布仰角：{}", cfg.tilt.label())),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.tilt = sh.editing.config.tilt.next();
+                        let lbl = sh.editing.config.tilt.label();
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("画布仰角：{lbl}"));
+                    }
+                },
+            ));
+
+            // Row 2: Width stepper + Height stepper
+            let y2 = y1 + row_gap;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y2, step, row_h],
+                Text::literal("-"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.adjust_width(-2.0);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + step + 3.0, y2, val_w, row_h],
+                Text::literal(format!("宽度：{:.0} 格", cfg.width_blocks)),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.width_blocks = 18.0;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal("宽度：18 格");
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + step + val_w + 6.0, y2, step, row_h],
+                Text::literal("+"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.adjust_width(2.0);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+
+            event.widgets.add_button(Button::new(
+                [rx, y2, step, row_h],
+                Text::literal("-"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.adjust_height(-2.0);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx + step + 3.0, y2, val_w, row_h],
+                Text::literal(format!("升空：{:.0} 格", cfg.height_offset)),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.height_offset = 18.0;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal("升空：18 格");
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx + step + val_w + 6.0, y2, step, row_h],
+                Text::literal("+"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.adjust_height(2.0);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+
+            // Row 3: Distance stepper + Facing
+            let y3 = y2 + row_gap;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y3, step, row_h],
+                Text::literal("-"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.adjust_distance(-2.0);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + step + 3.0, y3, val_w, row_h],
+                Text::literal(format!("距离：{:.0} 格", cfg.forward_offset)),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.forward_offset = 14.0;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal("距离：14 格");
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [lay.x0 + step + val_w + 6.0, y3, step, row_h],
+                Text::literal("+"),
+                move |_, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.adjust_distance(2.0);
+                        sh.save_editing(host.config_dir());
+                    }
+                    request_refresh();
+                },
+            ));
+
+            event.widgets.add_button(Button::new(
+                [rx, y3, half_w, row_h],
+                Text::literal(format!("朝向：{}", cfg.facing.label())),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.facing = sh.editing.config.facing.next();
+                        let lbl = sh.editing.config.facing.label();
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("朝向：{lbl}"));
+                    }
+                },
+            ));
+        }
+
+        SettingsTab::Effects => {
+            // Row 1: Duration + Fireworks & Lanterns
+            let y1 = lay.body_y + 6.0;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y1, half_w, row_h],
+                Text::literal(format!("演出节奏：{}", cfg.duration.label())),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.duration = sh.editing.config.duration.next();
+                        let lbl = sh.editing.config.duration.label();
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!("演出节奏：{lbl}"));
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx, y1, half_w, row_h],
+                Text::literal(format!(
+                    "烟花与孔明灯：{}",
+                    if cfg.fireworks { "开启" } else { "关闭" }
+                )),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.fireworks = !sh.editing.config.fireworks;
+                        let on = sh.editing.config.fireworks;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!(
+                            "烟花与孔明灯：{}",
+                            if on { "开启" } else { "关闭" }
+                        ));
+                    }
+                },
+            ));
+
+            // Row 2: Seamless finish + Auto dissolve
+            let y2 = y1 + 32.0;
+            event.widgets.add_button(Button::new(
+                [lay.x0, y2, half_w, row_h],
+                Text::literal(format!(
+                    "拼完无缝融合：{}",
+                    if cfg.seamless_finish {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
+                )),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.seamless_finish = !sh.editing.config.seamless_finish;
+                        let on = sh.editing.config.seamless_finish;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!(
+                            "拼完无缝融合：{}",
+                            if on { "开启" } else { "关闭" }
+                        ));
+                    }
+                },
+            ));
+            event.widgets.add_button(Button::new(
+                [rx, y2, half_w, row_h],
+                Text::literal(format!(
+                    "拼完状态：{}",
+                    if cfg.auto_dissolve {
+                        "自动星尘消散"
+                    } else {
+                        "停留展示"
+                    }
+                )),
+                move |state, host| {
+                    if let Ok(mut sh) = SHARED.lock() {
+                        sh.editing.config.auto_dissolve = !sh.editing.config.auto_dissolve;
+                        let on = sh.editing.config.auto_dissolve;
+                        sh.save_editing(host.config_dir());
+                        state.message = Text::literal(format!(
+                            "拼完状态：{}",
+                            if on {
+                                "自动星尘消散"
+                            } else {
+                                "停留展示"
+                            }
+                        ));
+                    }
+                },
+            ));
+        }
+    }
+
+    // ---- Bottom Action Bar (always visible) ----
+    let trigger_w = (lay.w * 0.38).floor();
     let act_w = ((lay.w - trigger_w - 12.0) / 3.0).floor();
 
     event.widgets.add_button(Button::new(
-        [lay.x0, y6, trigger_w, row_h],
+        [lay.x0, lay.footer_y, trigger_w, row_h],
         Text::literal("▶ 触发拼图演出"),
         move |_, host| {
             let params = if let Ok(mut sh) = SHARED.lock() {
@@ -492,8 +569,8 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + trigger_w + 4.0, y6, act_w, row_h],
-        Text::literal("✦ 星尘消散"),
+        [lay.x0 + trigger_w + 4.0, lay.footer_y, act_w, row_h],
+        Text::literal("✦ 消散"),
         move |_, host| {
             if let Ok(mut sh) = SHARED.lock()
                 && let Some(show) = &mut sh.active_show
@@ -504,16 +581,21 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + trigger_w + act_w + 8.0, y6, act_w, row_h],
-        Text::literal("■ 停止演出"),
+        [lay.x0 + trigger_w + act_w + 8.0, lay.footer_y, act_w, row_h],
+        Text::literal("■ 停止"),
         move |_, host| {
             crate::stop_show_and_music_unlocked(host);
             host.close_screen();
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + trigger_w + act_w * 2.0 + 12.0, y6, act_w, row_h],
-        Text::literal("保存关闭"),
+        [
+            lay.x0 + trigger_w + act_w * 2.0 + 12.0,
+            lay.footer_y,
+            act_w,
+            row_h,
+        ],
+        Text::literal("完成"),
         move |_, host| {
             if let Ok(mut sh) = SHARED.lock() {
                 sh.save_editing(host.config_dir());
@@ -523,7 +605,8 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
     ));
 }
 
-/// Render panel backdrop, live image thumbnail preview, and strictly centered titles UNDER widgets!
+/// Draw clean dark glass panel, framed live preview thumbnail, active tab underline and crisp labels
+/// strictly UNDER mounted widgets!
 pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgroundEvent<'_>) {
     if host.mod_screen() != Some(MOD_ID) {
         return;
@@ -531,60 +614,79 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
     let [sw, sh] = event.draw.size();
     let lay = compute_layout(sw, sh);
 
-    // Outer deep-space glass card (rendered BEFORE widgets so buttons stay crisp & bright).
-    let card = [lay.x0 - 12.0, lay.y0 - 10.0, lay.w + 24.0, lay.h + 18.0];
-    event.draw.fill(card, 0xD811_0E20);
-    // Subtle luminous violet-gold border
+    // Outer glass panel
+    let card = [lay.x0 - 12.0, lay.y0 - 8.0, lay.w + 24.0, lay.h + 12.0];
+    event.draw.fill(card, 0xD412_0F22);
     event
         .draw
         .fill([card[0], card[1], card[2], 2.0], 0xFF9E_7BFF);
     event.draw.fill(
         [card[0], card[1] + card[3] - 1.0, card[2], 1.0],
-        0x8858_4A8A,
+        0x885A_4E90,
     );
     event
         .draw
-        .fill([card[0], card[1], 1.0, card[3]], 0x8858_4A8A);
+        .fill([card[0], card[1], 1.0, card[3]], 0x885A_4E90);
     event.draw.fill(
         [card[0] + card[2] - 1.0, card[1], 1.0, card[3]],
-        0x8858_4A8A,
+        0x885A_4E90,
     );
 
-    // Divider line between media preview section and layout controls
+    // Soft divider above & below body area
     event
         .draw
-        .fill([lay.x0, lay.y0 + 77.0, lay.w, 1.0], 0x44A0_90FF);
+        .fill([lay.x0, lay.body_y - 6.0, lay.w, 1.0], 0x44A0_90FF);
+    event
+        .draw
+        .fill([lay.x0, lay.footer_y - 8.0, lay.w, 1.0], 0x44A0_90FF);
 
-    // Framed live image thumbnail preview box on the top-left!
+    // Thumbnail frame on top-left
     let p = lay.preview_rect;
     event.draw.fill(
         [p[0] - 1.0, p[1] - 1.0, p[2] + 2.0, p[3] + 2.0],
-        0xFFA8_8CFF,
+        0xFFC4_A8FF,
     );
-    event.draw.fill(p, 0xFF14_1224);
+    event.draw.fill(p, 0xFF17_1428);
 
-    let (title, subtitle, footer, preview_ready) = if let Ok(sh) = SHARED.lock() {
+    let (title, subtitle, footer, preview_ready, active_tab) = if let Ok(sh) = SHARED.lock() {
         let [bx, by, bz] = sh.editing.pos;
-        let title = format!("✦ 粒子拼图投影仪  ({bx}, {by}, {bz}) ✦");
+        let title = format!("粒子拼图投影仪  ({bx}, {by}, {bz})");
         let sub = if sh.editing.status_line.is_empty() {
-            format!(
-                "图片目录：{}   ·   自定义音乐：{}/music（.ogg / .wav）",
-                sh.editing.folder_hint, sh.editing.folder_hint
-            )
+            match sh.editing.tab {
+                SettingsTab::Media => {
+                    format!(
+                        "图片：{}/   ·   音乐：{}/music/",
+                        sh.editing.folder_hint, sh.editing.folder_hint
+                    )
+                }
+                SettingsTab::Space => "调整拼图块数、空中位置、尺寸与俯倾视角".to_owned(),
+                SettingsTab::Effects => "调整动画时长、烟花灯笼与无缝融合效果".to_owned(),
+            }
         } else {
             sh.editing.status_line.clone()
         };
-        let footer =
-            "提示：潜行右键可在方块表面贴按钮，按下或接入红石即自动发射光束触发演出".to_owned();
-        (title, sub, footer, sh.editing.preview_ready)
+        let footer = "潜行右键方块可贴原版按钮或接红石，按下即自动发射光束触发演出".to_owned();
+        (title, sub, footer, sh.editing.preview_ready, sh.editing.tab)
     } else {
         (
-            "✦ 粒子拼图投影仪 ✦".to_owned(),
+            "粒子拼图投影仪".to_owned(),
             String::new(),
             String::new(),
             false,
+            SettingsTab::Media,
         )
     };
+
+    // Active tab glowing indicator underline
+    let tab_idx = match active_tab {
+        SettingsTab::Media => 0,
+        SettingsTab::Space => 1,
+        SettingsTab::Effects => 2,
+    };
+    let active_x = lay.tab_x + (lay.tab_w + 4.0) * tab_idx as f32;
+    event
+        .draw
+        .fill([active_x, lay.tab_y + 21.0, lay.tab_w, 2.0], 0xFFFF_D86B);
 
     let _ = event.draw.draw_gui(&mut |canvas| {
         if preview_ready && let Ok(preview_id) = Identifier::parse(PREVIEW_TEX_ID) {
@@ -599,13 +701,14 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
                 0xFFFF_FFFF,
             );
         }
-        // Pass left edge `lay.x0` with `max_width = lay.w` so `TextAlign::Centre` centers cleanly!
+        // Left-aligned header next to thumbnail preview (clean and never off-center!)
+        let hdr_w = lay.w - lay.preview_rect[2] - 12.0;
         canvas.text_with_word_wrap(
             &Text::literal(&title),
-            [lay.x0, lay.y0 - 2.0],
+            [lay.tab_x, lay.y0 + 2.0],
             TextLayoutSpec {
-                max_width: lay.w,
-                align: TextAlign::Centre,
+                max_width: hdr_w,
+                align: TextAlign::Left,
                 scale: 1.0,
             },
             0xFFFF_E68F,
@@ -613,24 +716,24 @@ pub fn render_background(host: &dyn ClientHost, event: &mut ScreenRenderBackgrou
         )?;
         canvas.text_with_word_wrap(
             &Text::literal(&subtitle),
-            [lay.x0, lay.y0 + 12.0],
+            [lay.tab_x, lay.y0 + 14.0],
             TextLayoutSpec {
-                max_width: lay.w,
-                align: TextAlign::Centre,
+                max_width: hdr_w,
+                align: TextAlign::Left,
                 scale: 0.74,
             },
-            0xFFC2_CEFF,
+            0xFFB8_C8FF,
             false,
         )?;
         canvas.text_with_word_wrap(
             &Text::literal(&footer),
-            [lay.x0, lay.y0 + lay.h - 9.0],
+            [lay.x0, lay.footer_y + 26.0],
             TextLayoutSpec {
                 max_width: lay.w,
-                align: TextAlign::Centre,
+                align: TextAlign::Left,
                 scale: 0.72,
             },
-            0xFFA6_B2D6,
+            0xFF9E_AACF,
             false,
         )?;
         Ok(())

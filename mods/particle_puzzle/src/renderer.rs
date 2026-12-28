@@ -9,7 +9,7 @@ use crate::animation::{ActiveShow, FullCanvasPose, ParticleKind, PiecePose};
 use mod_api::{
     ClientHost, DrawBindings, Identifier, MeshDraw, PipelineBlend, RegisterRenderPipelinesEvent,
     RenderPipeline, RenderPipelineRef, Sampler, SamplerAddress, SamplerFilter, TextureSource,
-    WorldDepth, WorldDrawContext, WorldQuad, WorldRenderView,
+    WorldDepth, WorldDrawContext, WorldLine, WorldQuad, WorldRenderView,
 };
 
 pub const PIPELINE_ID: &str = "particle_puzzle:jigsaw_piece";
@@ -46,6 +46,7 @@ pub struct RenderState {
     uploaded_revision: u64,
     vertex_bytes: Vec<u8>,
     full_vertex_bytes: Vec<u8>,
+    world_lines: Vec<WorldLine>,
     world_quads: Vec<WorldQuad>,
     gather_scratch: Vec<([f64; 3], f32, u32)>,
 }
@@ -218,6 +219,33 @@ impl RenderState {
             }
         }
 
+        // 1.5 Crisp directed laser projection lines from the ground projector lens to each
+        //     launching/scanning piece (gives unmistakable directional projection feel!).
+        self.world_lines.clear();
+        for beam in show.directed_beams() {
+            let a_outer = (beam.intensity * 150.0).round() as u32;
+            let a_core = (beam.intensity * 235.0).round() as u32;
+            if a_outer > 8 {
+                self.world_lines.push(WorldLine::new(
+                    beam.from,
+                    beam.to,
+                    (a_outer << 24) | beam.rgb,
+                    3.2,
+                    WorldDepth::Tested,
+                ));
+                self.world_lines.push(WorldLine::new(
+                    beam.from,
+                    beam.to,
+                    (a_core << 24) | 0xFF_F7D2,
+                    1.35,
+                    WorldDepth::Tested,
+                ));
+            }
+        }
+        if !self.world_lines.is_empty() {
+            let _ = draw.lines(&self.world_lines);
+        }
+
         // 2. Unlit WorldQuads: fine glowing particles, beams, waterfalls, willow fireworks & lanterns.
         self.world_quads.clear();
 
@@ -323,10 +351,10 @@ impl RenderState {
                             cam_right,
                             p.pos,
                             p.vel,
-                            p.size * 0.55,
-                            0.18,
-                            0.45,
-                            2.2,
+                            p.size * 0.42,
+                            0.08,
+                            0.25,
+                            1.15,
                             (a8 << 24) | p.rgb,
                         );
                     }

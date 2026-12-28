@@ -99,10 +99,12 @@ impl SharedState {
         let images = config::scan_images(config_dir);
         let musics = config::scan_music(config_dir);
         let folder_hint = config::primary_puzzle_dir_hint(config_dir);
+        let prev_tab = self.editing.tab;
         self.editing = ui::EditingSession {
             dimension: dimension.to_owned(),
             pos,
             config: cfg,
+            tab: prev_tab,
             images,
             musics,
             folder_hint,
@@ -388,12 +390,14 @@ impl Hooks for ParticlePuzzleMod {
             upload_preview_if_dirty_unlocked(host);
         }
 
-        // 2. Flush any deferred UI rebuild safely outside button callbacks and locks.
+        // 2. Flush any deferred UI rebuild by closing & reopening MOD_ID so `screen_init_post`
+        //    always re-runs (re-calling `mod_screen_open` while already open is a no-op!).
         let reopen = SHARED
             .lock()
             .map(|mut sh| std::mem::take(&mut sh.pending_reopen))
             .unwrap_or(false);
         if reopen && host.mod_screen() == Some(MOD_ID) {
+            host.mod_screen_close(MOD_ID);
             host.mod_screen_open(MOD_ID);
         }
 

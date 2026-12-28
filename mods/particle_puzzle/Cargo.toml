@@ -1,6 +1,6 @@
 [package]
 name = "mod-particle-puzzle"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "PolyForm-Shield-1.0.0"
 description = "Particle Puzzle Projector mod for Starling/Sunrise: 3D projector beam launch, interlocking jigsaw sky show, custom music/SFX, preview UI and redstone trigger."

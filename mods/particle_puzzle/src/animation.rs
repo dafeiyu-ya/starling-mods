@@ -86,6 +86,16 @@ pub struct FullCanvasPose {
     pub alpha: f32,
 }
 
+/// A crisp, directed laser-like projection ray linking the projector lens directly to a piece
+/// currently being launched or scanned into existence in the sky!
+#[derive(Clone, Copy, Debug)]
+pub struct DirectedBeam {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub rgb: u32,
+    pub intensity: f32,
+}
+
 pub struct ActiveShow {
     pub dimension: String,
     /// Exact lens top of the projector block (`[x+0.5, y+1.06, z+0.5]`).
@@ -401,44 +411,12 @@ impl ActiveShow {
             self.begin_dissolve();
         }
 
-        // Stage 0: Projector lens continuous energy pillar & comet trails shooting toward sky pieces!
+        // Stage 0: Directed energy beams shooting from the projector lens straight to each piece!
+        // (No aimless vertical smoke pillars — every particle travels explicitly along `origin -> sky`.)
         self.beam_accum += dt;
-        let emit_beam = self.beam_accum >= 0.025;
+        let emit_beam = self.beam_accum >= 0.022;
         if emit_beam {
             self.beam_accum = 0.0;
-        }
-        let any_beaming = self.phase == ShowPhase::Assembling
-            && self
-                .tracks
-                .iter()
-                .any(|t| self.elapsed >= t.t_beam_start && self.elapsed <= t.t_gather_start);
-
-        if emit_beam && any_beaming && self.particles.len() < 4200 {
-            // Luminous upward spiral energy pillar rising right out of the projector lens!
-            let ang = self.elapsed * 9.5;
-            let rad = 0.28;
-            for k in 0..2 {
-                let a = ang + k as f32 * std::f32::consts::PI;
-                self.particles.push(LiveParticle {
-                    pos: [
-                        self.origin[0] + f64::from(a.cos() * rad),
-                        self.origin[1] + 0.08,
-                        self.origin[2] + f64::from(a.sin() * rad),
-                    ],
-                    vel: [
-                        a.cos() * 0.35,
-                        6.5 + next_f32(&mut self.rng) * 3.5,
-                        a.sin() * 0.35,
-                    ],
-                    gravity: 0.0,
-                    drag: 0.985,
-                    age: 0.0,
-                    max_age: 0.75,
-                    size: 0.13,
-                    rgb: if k == 0 { 0xFF_E68E } else { 0x9C_E4FF },
-                    kind: ParticleKind::BeamTrail,
-                });
-            }
         }
 
         self.waterfall_accum += dt;
@@ -448,7 +426,8 @@ impl ActiveShow {
         }
 
         let mut comet_arrivals: Vec<([f64; 3], u32)> = Vec::new();
-        let mut comet_trails: Vec<([f64; 3], [f32; 3], u32)> = Vec::new();
+        let mut directed_pulses: Vec<([f64; 3], [f32; 3], u32)> = Vec::new();
+        let mut scan_sparks: Vec<([f64; 3], u32)> = Vec::new();
         let mut snap_events: Vec<([f64; 3], u32)> = Vec::new();
         let mut waterfall_sources: Vec<([f64; 3], u32)> = Vec::new();
         let total_pieces = self.tracks.len().max(1);
@@ -456,7 +435,8 @@ impl ActiveShow {
         for track in &mut self.tracks {
             let accent = self.puzzle.pieces[track.piece_idx].accent_rgb;
 
-            // Emit comet projectile trail from projector lens -> sky staging point.
+            // Stage 0: High-speed directed comet & particle stream flying explicitly from
+            // `origin` (projector lens) -> `stage_pos` (piece sky position)!
             if emit_beam
                 && self.phase != ShowPhase::Dissolving
                 && self.elapsed >= track.t_beam_start
@@ -465,8 +445,47 @@ impl ActiveShow {
                 let u = ((self.elapsed - track.t_beam_start)
                     / (track.t_gather_start - track.t_beam_start))
                     .clamp(0.0, 1.0);
-                let (pos, vel) = eval_beam_comet(self.origin, track.stage_pos, track.beam_arc, u);
-                comet_trails.push((pos, vel, accent));
+                let (pos, tangent) =
+                    eval_beam_comet(self.origin, track.stage_pos, track.beam_arc, u);
+                // Normalize direction & give crisp forward speed along the trajectory
+                let len =
+                    (tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2])
+                        .sqrt()
+                        .max(0.1);
+                let dir = [tangent[0] / len, tangent[1] / len, tangent[2] / len];
+                directed_pulses.push((pos, [dir[0] * 14.0, dir[1] * 14.0, dir[2] * 14.0], accent));
+            }
+
+            // Stage 1: While piece is being sketched, keep firing fast directed energy pulses
+            // straight from the projector lens to the piece's moving scan point!
+            if emit_beam
+                && self.phase != ShowPhase::Dissolving
+                && self.elapsed >= track.t_gather_start
+                && self.elapsed < track.t_gather_end
+            {
+                let g_t = ((self.elapsed - track.t_gather_start)
+                    / (track.t_gather_end - track.t_gather_start))
+                    .clamp(0.0, 1.0);
+                let scan_pt = scan_point_on_piece(
+                    track,
+                    self.elapsed,
+                    g_t,
+                    self.canvas_center,
+                    self.right_axis,
+                    self.up_axis,
+                    self.forward_axis,
+                    self.cell_w,
+                    self.cell_h,
+                );
+                let dx = (scan_pt[0] - self.origin[0]) as f32;
+                let dy = (scan_pt[1] - self.origin[1]) as f32;
+                let dz = (scan_pt[2] - self.origin[2]) as f32;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+                let speed = (dist / 0.55).clamp(22.0, 48.0);
+                let vel = [dx / dist * speed, dy / dist * speed, dz / dist * speed];
+                // Spawn energy pulse right at the projector lens aimed squarely at `scan_pt`!
+                directed_pulses.push((self.origin, vel, accent));
+                scan_sparks.push((scan_pt, accent));
             }
 
             // Comet arrives at sky point -> burst open to start sketching this piece!
@@ -518,39 +537,45 @@ impl ActiveShow {
             }
         }
 
-        for (pos, vel, accent) in comet_trails {
+        for (pos, vel, accent) in directed_pulses {
             if self.particles.len() < 4200 {
-                // Bright comet head + trailing sparks
+                // Crisp directional starlight packet flying straight along the beam vector!
                 self.particles.push(LiveParticle {
                     pos,
-                    vel: [vel[0] * 0.28, vel[1] * 0.28, vel[2] * 0.28],
-                    gravity: -0.35,
-                    drag: 0.93,
+                    vel,
+                    gravity: 0.0,
+                    drag: 0.995,
                     age: 0.0,
-                    max_age: 0.42,
-                    size: 0.20,
-                    rgb: 0xFF_F4BE,
+                    max_age: 0.56,
+                    size: 0.095,
+                    rgb: if next_f32(&mut self.rng) < 0.55 {
+                        0xFF_F3B8
+                    } else {
+                        accent
+                    },
                     kind: ParticleKind::BeamTrail,
                 });
+            }
+        }
+
+        for (pt, accent) in scan_sparks {
+            if self.particles.len() < 4200 {
+                // Fine sparks spraying off the laser scan point as it draws the piece!
                 for _ in 0..2 {
                     self.particles.push(LiveParticle {
-                        pos: [
-                            pos[0] + f64::from((next_f32(&mut self.rng) - 0.5) * 0.35),
-                            pos[1] + f64::from((next_f32(&mut self.rng) - 0.5) * 0.35),
-                            pos[2] + f64::from((next_f32(&mut self.rng) - 0.5) * 0.35),
-                        ],
+                        pos: pt,
                         vel: [
-                            (next_f32(&mut self.rng) - 0.5) * 1.3,
-                            (next_f32(&mut self.rng) - 0.5) * 1.3 - 0.4,
-                            (next_f32(&mut self.rng) - 0.5) * 1.3,
+                            (next_f32(&mut self.rng) - 0.5) * 2.4,
+                            (next_f32(&mut self.rng) - 0.4) * 2.4,
+                            (next_f32(&mut self.rng) - 0.5) * 2.4,
                         ],
-                        gravity: -1.1,
-                        drag: 0.95,
+                        gravity: -1.4,
+                        drag: 0.94,
                         age: 0.0,
-                        max_age: 0.55 + next_f32(&mut self.rng) * 0.45,
-                        size: 0.10,
-                        rgb: if next_f32(&mut self.rng) < 0.6 {
-                            0xFF_DF80
+                        max_age: 0.42 + next_f32(&mut self.rng) * 0.35,
+                        size: 0.075,
+                        rgb: if next_f32(&mut self.rng) < 0.5 {
+                            0xFF_F0A8
                         } else {
                             accent
                         },
@@ -802,6 +827,56 @@ impl ActiveShow {
         });
     }
 
+    /// Active sharp projection beams from the ground projector lens to every piece currently
+    /// launching or being sketched in the sky!
+    pub fn directed_beams(&self) -> Vec<DirectedBeam> {
+        if self.phase == ShowPhase::Dissolving {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for tr in &self.tracks {
+            let accent = self.puzzle.pieces[tr.piece_idx].accent_rgb;
+            if self.elapsed >= tr.t_beam_start && self.elapsed < tr.t_gather_start {
+                let u = ((self.elapsed - tr.t_beam_start) / (tr.t_gather_start - tr.t_beam_start))
+                    .clamp(0.0, 1.0);
+                let (head, _) = eval_beam_comet(self.origin, tr.stage_pos, tr.beam_arc, u);
+                out.push(DirectedBeam {
+                    from: self.origin,
+                    to: head,
+                    rgb: accent,
+                    intensity: 0.85,
+                });
+            } else if self.elapsed >= tr.t_gather_start && self.elapsed < tr.t_gather_end {
+                let g_t = ((self.elapsed - tr.t_gather_start)
+                    / (tr.t_gather_end - tr.t_gather_start))
+                    .clamp(0.0, 1.0);
+                let scan_pt = scan_point_on_piece(
+                    tr,
+                    self.elapsed,
+                    g_t,
+                    self.canvas_center,
+                    self.right_axis,
+                    self.up_axis,
+                    self.forward_axis,
+                    self.cell_w,
+                    self.cell_h,
+                );
+                let fade = if g_t > 0.8 {
+                    (1.0 - (g_t - 0.8) / 0.2).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                out.push(DirectedBeam {
+                    from: self.origin,
+                    to: scan_pt,
+                    rgb: accent,
+                    intensity: fade,
+                });
+            }
+        }
+        out
+    }
+
     pub fn piece_poses(&self) -> Vec<PiecePose> {
         let seamless_fade = 1.0 - self.seamless_blend();
         if seamless_fade <= 0.01 {
@@ -927,6 +1002,40 @@ impl ActiveShow {
             }
         }
     }
+}
+
+/// Moving laser-scan point sweeping around a piece as the projector draws it into existence.
+#[allow(clippy::too_many_arguments)]
+fn scan_point_on_piece(
+    tr: &PieceTrack,
+    elapsed: f32,
+    gather_t: f32,
+    canvas_center: [f64; 3],
+    base_right: [f32; 3],
+    base_up: [f32; 3],
+    base_fwd: [f32; 3],
+    cell_w: f32,
+    cell_h: f32,
+) -> [f64; 3] {
+    let pose = compute_track_pose(
+        tr,
+        elapsed,
+        canvas_center,
+        base_right,
+        base_up,
+        base_fwd,
+        cell_w,
+        cell_h,
+    );
+    let ang = gather_t * std::f32::consts::TAU * 1.6 + tr.piece_idx as f32;
+    let radius = (1.0 - gather_t * 0.55) * 0.55;
+    let lx = ang.cos() * radius * cell_w;
+    let ly = ang.sin() * radius * cell_h;
+    [
+        pose.center[0] + f64::from(pose.right_axis[0] * lx + pose.up_axis[0] * ly),
+        pose.center[1] + f64::from(pose.right_axis[1] * lx + pose.up_axis[1] * ly),
+        pose.center[2] + f64::from(pose.right_axis[2] * lx + pose.up_axis[2] * ly),
+    ]
 }
 
 /// Quadratic Bézier trajectory from projector lens `start` up to sky point `end`.
