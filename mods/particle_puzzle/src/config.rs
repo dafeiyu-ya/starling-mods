@@ -340,6 +340,8 @@ pub struct ProjectorConfig {
     /// Music volume percentage (`0`, `50`, `80`, or `100`).
     pub music_volume: u8,
     pub sound_effects: bool,
+    /// Whether to post routine show status tips into the chat bar (default `false` for clean zero-hitch viewing!).
+    pub show_chat_tips: bool,
     /// Dominant theme RGB (`0x00RRGGBB`) extracted from the selected image for the projector's ambient glow!
     pub theme_rgb: u32,
 }
@@ -371,6 +373,7 @@ impl Default for ProjectorConfig {
             music_key: DEFAULT_MUSIC.to_owned(),
             music_volume: 80,
             sound_effects: true,
+            show_chat_tips: false,
             theme_rgb: 0xB8_8CFF,
         }
     }

@@ -79,6 +79,21 @@ struct SlideshowState {
     index: usize,
 }
 
+struct BakedShowJob {
+    generation: u64,
+    dimension: String,
+    pos: [i32; 3],
+    cfg: ProjectorConfig,
+    yaw_deg: f32,
+    show_seed: u64,
+    keep_music: bool,
+    music_clock: f32,
+    theme_rgb: u32,
+    baked: jigsaw::BakedPuzzle,
+    subtitle_track: subtitles::SubtitleTrack,
+    tip_msg: Option<String>,
+}
+
 pub(crate) struct SharedState {
     pub config_dir: Option<PathBuf>,
     pub store: ProjectorStore,
@@ -95,6 +110,8 @@ pub(crate) struct SharedState {
     pending_triggers: VecDeque<RedstoneTrigger>,
     pending_removals: VecDeque<(String, [i32; 3])>,
     pending_net: VecDeque<ShowSyncPacket>,
+    pending_baked: Option<Result<BakedShowJob, String>>,
+    bake_generation: u64,
     pub pending_reopen: bool,
     texture_revision: u64,
     show_seed_counter: u64,
@@ -118,6 +135,8 @@ impl Default for SharedState {
             pending_triggers: VecDeque::new(),
             pending_removals: VecDeque::new(),
             pending_net: VecDeque::new(),
+            pending_baked: None,
+            bake_generation: 0,
             pending_reopen: false,
             texture_revision: 0,
             show_seed_counter: 0,
@@ -171,101 +190,52 @@ impl SharedState {
         };
     }
 
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    pub fn prepare_show(
+    pub fn install_baked_show(
         &mut self,
         config_dir: &Path,
-        dimension: &str,
-        pos: [i32; 3],
-        cfg: &ProjectorConfig,
-        yaw_deg: f32,
-        keep_music: bool,
-        music_clock: f32,
-        show_seed: u64,
-    ) -> Result<
-        (
-            String,
-            u64,
-            u32,
-            u32,
-            Vec<u8>,
-            u32,
-            u32,
-            Vec<u8>,
-            Option<ActiveMusic>,
-        ),
-        String,
-    > {
+        job: BakedShowJob,
+    ) -> Option<(Option<String>, u64, u32, u32, Vec<u8>, u32, u32, Vec<u8>)> {
+        if job.generation != self.bake_generation {
+            return None;
+        }
         self.ensure_store_loaded(config_dir);
-        let resolved = config::resolve_image_path(config_dir, &cfg.image_name);
-        if !cfg.image_name.is_empty() && resolved.is_none() {
-            log::warn!(
-                "particle_puzzle: image '{}' not found locally, using built-in art",
-                cfg.image_name
-            );
+        let mut stored_cfg = self.store.get(&job.dimension, job.pos);
+        if stored_cfg.theme_rgb != job.theme_rgb {
+            stored_cfg.theme_rgb = job.theme_rgb;
+            self.store
+                .set(&job.dimension, job.pos, stored_cfg, config_dir);
         }
-        let (src_w, src_h, src_rgba) = jigsaw::load_source_rgba(resolved.as_deref())?;
-        let theme_rgb = jigsaw::extract_theme_rgb(&src_rgba);
-        let mut stored_cfg = self.store.get(dimension, pos);
-        if stored_cfg.theme_rgb != theme_rgb {
-            stored_cfg.theme_rgb = theme_rgb;
-            self.store.set(dimension, pos, stored_cfg, config_dir);
-        }
-        let mut live_cfg = cfg.clone();
-        live_cfg.theme_rgb = theme_rgb;
 
         self.texture_revision = self.texture_revision.wrapping_add(1).max(1);
         let rev = self.texture_revision;
-        let aspect = (src_w as f32 / src_h.max(1) as f32).clamp(0.35, 3.0);
-        let (cols, rows) = animation::pick_random_grid(aspect, show_seed);
-        let baked = jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cols, rows, live_cfg.glow_border);
-        let atlas_w = baked.atlas_w;
-        let atlas_h = baked.atlas_h;
-        let atlas_rgba = baked.atlas_rgba.clone();
-        let full_w = baked.full_w;
-        let full_h = baked.full_h;
-        let full_rgba = baked.full_rgba.clone();
-
-        let subtitle_track = subtitles::SubtitleTrack::load(
-            config_dir,
-            &live_cfg.custom_text,
-            &live_cfg.image_name,
-            &live_cfg.music_key,
-        );
+        let atlas_w = job.baked.atlas_w;
+        let atlas_h = job.baked.atlas_h;
+        let atlas_rgba = job.baked.atlas_rgba.clone();
+        let full_w = job.baked.full_w;
+        let full_h = job.baked.full_h;
+        let full_rgba = job.baked.full_rgba.clone();
 
         let mut show = ActiveShow::start(
-            dimension.to_owned(),
-            pos,
-            &live_cfg,
-            yaw_deg,
-            baked,
-            subtitle_track,
-            music_clock,
+            job.dimension,
+            job.pos,
+            &job.cfg,
+            job.yaw_deg,
+            job.baked,
+            job.subtitle_track,
+            job.music_clock,
             rev,
-            show_seed,
+            job.show_seed,
         );
-        if keep_music && let Some(prev) = self.active_show.take() {
+        if job.keep_music
+            && let Some(prev) = self.active_show.take()
+        {
             let carry: Vec<LiveParticle> = prev.particles;
             show.absorb_lingering_particles(carry);
         }
         self.active_show = Some(show);
         self.previewing_music = false;
-        let old_music = if keep_music {
-            None
-        } else {
-            self.active_music.take()
-        };
-
-        let title = if cfg.image_name.is_empty() || resolved.is_none() {
-            "内置示例：星空皇冠狐"
-        } else {
-            cfg.image_name.as_str()
-        };
-        Ok((
-            format!(
-                "§e[粒子拼图]§r 正在以「{}」呈现「{title}」（随机 {cols}×{rows} 块）！",
-                cfg.launch_style.label()
-            ),
+        Some((
+            job.tip_msg,
             rev,
             atlas_w,
             atlas_h,
@@ -273,13 +243,14 @@ impl SharedState {
             full_w,
             full_h,
             full_rgba,
-            old_music,
         ))
     }
 }
 
 pub(crate) fn stop_show_and_music_unlocked(host: &dyn ClientHost) {
     let old_music = SHARED.lock().ok().and_then(|mut sh| {
+        sh.bake_generation = sh.bake_generation.wrapping_add(1);
+        sh.pending_baked = None;
         sh.active_show = None;
         sh.slideshow = None;
         sh.previewing_music = false;
@@ -367,7 +338,7 @@ pub(crate) fn request_trigger_show(
     dimension: &str,
     pos: [i32; 3],
     cfg: &ProjectorConfig,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let (yaw, seed) = SHARED
         .lock()
         .map(|mut s| (s.last_camera_yaw, s.next_show_seed(pos)))
@@ -384,7 +355,9 @@ pub(crate) fn request_trigger_show(
             config_json,
         };
         if to_server.send(host, &pkt).is_ok() {
-            return Ok("§e[粒子拼图]§r 已发送投影指令，正在同步夜空演出…".to_owned());
+            return Ok(cfg
+                .show_chat_tips
+                .then(|| "§e[粒子拼图]§r 已发送投影指令，正在同步夜空演出…".to_owned()));
         }
     }
     trigger_show_local(host, dimension, pos, cfg, yaw, seed, false, 0.0, true)
@@ -461,7 +434,7 @@ fn trigger_show_local(
     keep_music: bool,
     music_clock: f32,
     init_slideshow: bool,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let dir = host.config_dir().to_path_buf();
 
     // Build slideshow playlist if `PlayMode::Slideshow` is enabled on initial trigger.
@@ -502,31 +475,24 @@ fn trigger_show_local(
         cfg.clone()
     };
 
-    let (msg, rev, aw, ah, argba, fw, fh, frgba, old_music) = {
+    let (generation, old_music) = {
         let mut sh = SHARED.lock().map_err(|_| "内部状态锁定失败".to_owned())?;
-        sh.prepare_show(
-            &dir,
-            dimension,
-            pos,
-            &effective_cfg,
-            yaw_deg,
-            keep_music,
-            music_clock,
-            show_seed,
-        )?
+        sh.ensure_store_loaded(&dir);
+        sh.bake_generation = sh.bake_generation.wrapping_add(1).max(1);
+        sh.pending_baked = None;
+        sh.previewing_music = false;
+        let old = if keep_music {
+            None
+        } else {
+            sh.active_music.take()
+        };
+        (sh.bake_generation, old)
     };
     if let Some(music) = old_music {
         music.stop(host);
     }
-    let ok_atlas = renderer::upload_dynamic_unlocked(host, renderer::ATLAS_TEX_ID, aw, ah, &argba);
-    let ok_full = renderer::upload_dynamic_unlocked(host, renderer::FULL_TEX_ID, fw, fh, &frgba);
-    if ok_atlas
-        && ok_full
-        && let Ok(mut sh) = SHARED.lock()
-    {
-        sh.render.mark_uploaded(rev);
-    }
 
+    // Start music right away (streaming OGG opens in <2ms on audio thread!)
     if !keep_music {
         match audio::start_music(
             host,
@@ -545,7 +511,69 @@ fn trigger_show_local(
             }
         }
     }
-    Ok(msg)
+
+    // Run CPU-heavy image decode + jigsaw atlas baking on a background worker thread so the
+    // game's render thread NEVER hitches or drops frames on show start or slideshow switches!
+    let bg_dir = dir;
+    let bg_dim = dimension.to_owned();
+    let bg_cfg = effective_cfg;
+    std::thread::spawn(move || {
+        let res = (|| -> Result<BakedShowJob, String> {
+            let resolved = config::resolve_image_path(&bg_dir, &bg_cfg.image_name);
+            if !bg_cfg.image_name.is_empty() && resolved.is_none() {
+                log::warn!(
+                    "particle_puzzle: image '{}' not found locally, using built-in art",
+                    bg_cfg.image_name
+                );
+            }
+            let (src_w, src_h, src_rgba) = jigsaw::load_source_rgba(resolved.as_deref())?;
+            let theme_rgb = jigsaw::extract_theme_rgb(&src_rgba);
+            let mut live_cfg = bg_cfg.clone();
+            live_cfg.theme_rgb = theme_rgb;
+            let aspect = (src_w as f32 / src_h.max(1) as f32).clamp(0.35, 3.0);
+            let (cols, rows) = animation::pick_random_grid(aspect, show_seed);
+            let baked =
+                jigsaw::bake_puzzle(src_w, src_h, &src_rgba, cols, rows, live_cfg.glow_border);
+            let subtitle_track = subtitles::SubtitleTrack::load(
+                &bg_dir,
+                &live_cfg.custom_text,
+                &live_cfg.image_name,
+                &live_cfg.music_key,
+            );
+            let title = if live_cfg.image_name.is_empty() || resolved.is_none() {
+                "内置示例：星空皇冠狐"
+            } else {
+                live_cfg.image_name.as_str()
+            };
+            let tip_msg = live_cfg.show_chat_tips.then(|| {
+                format!(
+                    "§e[粒子拼图]§r 正在以「{}」呈现「{title}」（随机 {cols}×{rows} 块）！",
+                    live_cfg.launch_style.label()
+                )
+            });
+            Ok(BakedShowJob {
+                generation,
+                dimension: bg_dim,
+                pos,
+                cfg: live_cfg,
+                yaw_deg,
+                show_seed,
+                keep_music,
+                music_clock,
+                theme_rgb,
+                baked,
+                subtitle_track,
+                tip_msg,
+            })
+        })();
+        if let Ok(mut sh) = SHARED.lock()
+            && sh.bake_generation == generation
+        {
+            sh.pending_baked = Some(res);
+        }
+    });
+
+    Ok(None)
 }
 
 fn upload_preview_if_dirty_unlocked(host: &mut dyn ClientHost) {
@@ -598,20 +626,26 @@ impl BlockPart for ProjectorBlockPart {
             let dir = client.config_dir().to_path_buf();
             let dim = event.click.dimension.key().id().to_owned();
             let pos = event.click.pos;
-            if let Ok(mut sh) = SHARED.lock() {
+            let show_tips = if let Ok(mut sh) = SHARED.lock() {
                 sh.ensure_store_loaded(&dir);
+                let tips = sh.store.get(&dim, pos).show_chat_tips;
                 sh.store.set_bound(&dim, pos, &dir);
-            }
+                tips
+            } else {
+                false
+            };
             let center = [
                 f64::from(pos[0]) + 0.5,
                 f64::from(pos[1]) + 1.0,
                 f64::from(pos[2]) + 0.5,
             ];
             audio::play_cue(client, audio::AudioCue::WandChime(center));
-            let _ = client.chat_line(Text::literal(format!(
-                "§e[星辰指挥棒]§r 已绑定投影仪 ({}, {}, {})！现在可以在远处右键挥棒遥控开演 / 切图 / 谢幕。",
-                pos[0], pos[1], pos[2]
-            )));
+            if show_tips {
+                let _ = client.chat_line(Text::literal(format!(
+                    "§e[星辰指挥棒]§r 已绑定投影仪 ({}, {}, {})！现在可以在远处右键挥棒遥控开演 / 切图 / 谢幕。",
+                    pos[0], pos[1], pos[2]
+                )));
+            }
             return Some(InteractionResult::Success);
         }
         Some(InteractionResult::Success)
@@ -697,7 +731,7 @@ impl ItemPart for ShowWandItemPart {
             Stop,
         }
 
-        let (action, cam_pos) = {
+        let (action, cam_pos, show_tips) = {
             let Ok(mut guard) = SHARED.lock() else {
                 return Some(InteractionResult::Success);
             };
@@ -705,8 +739,12 @@ impl ItemPart for ShowWandItemPart {
             sh.ensure_store_loaded(&dir);
             let cam = sh.last_camera_pos;
             let has_multi_slide = sh.slideshow.as_ref().is_some_and(|s| s.playlist.len() > 1);
-            let act = if let Some(show) = &mut sh.active_show {
-                match show.phase {
+            let (act, tips) = if let Some(show) = &mut sh.active_show {
+                let t = sh
+                    .store
+                    .get(&show.dimension, show.projector_pos)
+                    .show_chat_tips;
+                let a = match show.phase {
                     ShowPhase::Dissolving => WandAction::Stop,
                     ShowPhase::Completed
                         if show.play_mode == PlayMode::Slideshow && has_multi_slide =>
@@ -714,7 +752,8 @@ impl ItemPart for ShowWandItemPart {
                         WandAction::NextSlide
                     }
                     ShowPhase::Assembling | ShowPhase::Completed => WandAction::Dissolve,
-                }
+                };
+                (a, t)
             } else {
                 let (dim, pos) = if let Some((bdim, bpos)) = sh.store.bound_projector.clone() {
                     (bdim, bpos)
@@ -731,18 +770,20 @@ impl ItemPart for ShowWandItemPart {
                     )
                 };
                 let cfg = sh.store.get(&dim, pos);
-                WandAction::Start { dim, pos, cfg }
+                let t = cfg.show_chat_tips;
+                (WandAction::Start { dim, pos, cfg }, t)
             };
-            (act, cam)
+            (act, cam, tips)
         };
 
         audio::play_cue(client, audio::AudioCue::WandChime(cam_pos));
         match action {
             WandAction::Start { dim, pos, cfg } => {
                 match request_trigger_show(client, &dim, pos, &cfg) {
-                    Ok(msg) => {
+                    Ok(Some(msg)) => {
                         let _ = client.chat_line(Text::literal(msg));
                     }
+                    Ok(None) => {}
                     Err(err) => {
                         let _ = client.chat_line(Text::literal(format!("§c[星辰指挥棒] {err}")));
                     }
@@ -750,18 +791,25 @@ impl ItemPart for ShowWandItemPart {
             }
             WandAction::NextSlide => {
                 request_next_slide(client);
-                let _ = client.chat_line(Text::literal(
-                    "§e[星辰指挥棒]§r 正在丝滑切入下一张相册图片…",
-                ));
+                if show_tips {
+                    let _ = client.chat_line(Text::literal(
+                        "§e[星辰指挥棒]§r 正在丝滑切入下一张相册图片…",
+                    ));
+                }
             }
             WandAction::Dissolve => {
                 request_dissolve_show(client);
-                let _ = client.chat_line(Text::literal("§e[星辰指挥棒]§r 已远程触发夜空谢幕！"));
+                if show_tips {
+                    let _ =
+                        client.chat_line(Text::literal("§e[星辰指挥棒]§r 已远程触发夜空谢幕！"));
+                }
             }
             WandAction::Stop => {
                 request_stop_show(client);
-                let _ =
-                    client.chat_line(Text::literal("§e[星辰指挥棒]§r 已停止当前演出与背景音乐。"));
+                if show_tips {
+                    let _ = client
+                        .chat_line(Text::literal("§e[星辰指挥棒]§r 已停止当前演出与背景音乐。"));
+                }
             }
         }
         Some(InteractionResult::Success)
@@ -969,9 +1017,10 @@ impl Hooks for ParticlePuzzleMod {
         };
         for (dim, pos, cfg) in triggers {
             match request_trigger_show(host, &dim, pos, &cfg) {
-                Ok(msg) => {
+                Ok(Some(msg)) => {
                     let _ = host.chat_line(Text::literal(msg));
                 }
+                Ok(None) => {}
                 Err(err) => {
                     let _ = host.chat_line(Text::literal(format!("§c[粒子拼图] {err}")));
                 }
@@ -1000,9 +1049,10 @@ impl Hooks for ParticlePuzzleMod {
                         0.0,
                         true,
                     ) {
-                        Ok(msg) => {
+                        Ok(Some(msg)) => {
                             let _ = host.chat_line(Text::literal(msg));
                         }
+                        Ok(None) => {}
                         Err(err) => {
                             let _ = host.chat_line(Text::literal(format!("§c[粒子拼图] {err}")));
                         }
@@ -1027,6 +1077,50 @@ impl Hooks for ParticlePuzzleMod {
                     stop_show_and_music_unlocked(host);
                 }
                 _ => {}
+            }
+        }
+
+        // 4.5 Install finished background-baked show with ZERO main-thread bake stutter!
+        let baked_ready = SHARED
+            .lock()
+            .ok()
+            .and_then(|mut sh| sh.pending_baked.take());
+        if let Some(result) = baked_ready {
+            match result {
+                Ok(job) => {
+                    let installed = SHARED
+                        .lock()
+                        .ok()
+                        .and_then(|mut sh| sh.install_baked_show(&dir, job));
+                    if let Some((tip_msg, rev, aw, ah, argba, fw, fh, frgba)) = installed {
+                        let ok1 = renderer::upload_dynamic_unlocked(
+                            host,
+                            renderer::ATLAS_TEX_ID,
+                            aw,
+                            ah,
+                            &argba,
+                        );
+                        let ok2 = renderer::upload_dynamic_unlocked(
+                            host,
+                            renderer::FULL_TEX_ID,
+                            fw,
+                            fh,
+                            &frgba,
+                        );
+                        if ok1
+                            && ok2
+                            && let Ok(mut sh) = SHARED.lock()
+                        {
+                            sh.render.mark_uploaded(rev);
+                        }
+                        if let Some(msg) = tip_msg {
+                            let _ = host.chat_line(Text::literal(msg));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = host.chat_line(Text::literal(format!("§c[粒子拼图] {err}")));
+                }
             }
         }
 
@@ -1097,7 +1191,7 @@ impl Hooks for ParticlePuzzleMod {
         }
         if let Some((dim, pos, next_cfg, yaw, seed, clock)) = next_slide {
             // Keep background music playing continuously across slideshow photos with synced seed!
-            if let Ok(msg) =
+            if let Ok(Some(msg)) =
                 trigger_show_local(host, &dim, pos, &next_cfg, yaw, seed, true, clock, false)
             {
                 let _ = host.chat_line(Text::literal(msg));
@@ -1220,7 +1314,8 @@ fn run_command(host: &mut dyn ClientHost, words: &[&str]) -> String {
                     ..Default::default()
                 };
                 match request_trigger_show(host, &dim, pos, &cfg) {
-                    Ok(msg) => msg,
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => "§e[粒子拼图]§r 演出已启动。".to_owned(),
                     Err(err) => format!("§c[粒子拼图] {err}"),
                 }
             } else {

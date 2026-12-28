@@ -410,13 +410,13 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
 
-    // ---- Row 5: Play Mode + Finale Curtain + Volume (3 clean equal buttons) ----
+    // ---- Row 5: Play Mode + Finale Curtain + Volume + Chat Tips Toggle (4 clean buttons) ----
     let y5 = y4 + row_gap;
-    let t_gap = 6.0;
-    let t_w = ((lay.w - t_gap * 2.0) / 3.0).floor();
+    let q_gap = 4.0;
+    let q_w = ((lay.w - q_gap * 3.0) / 4.0).floor();
 
     event.widgets.add_button(Button::new(
-        [lay.x0, y5, t_w, row_h],
+        [lay.x0, y5, q_w, row_h],
         Text::literal(format!("播放：{}", play_mode_label(&cfg))),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -428,7 +428,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + t_w + t_gap, y5, t_w, row_h],
+        [lay.x0 + q_w + q_gap, y5, q_w, row_h],
         Text::literal(format!("谢幕：{}", cfg.finale_style.label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -443,7 +443,7 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         },
     ));
     event.widgets.add_button(Button::new(
-        [lay.x0 + (t_w + t_gap) * 2.0, y5, t_w, row_h],
+        [lay.x0 + (q_w + q_gap) * 2.0, y5, q_w, row_h],
         Text::literal(format!("音量：{}", cfg.volume_label())),
         move |state, host| {
             if let Ok(mut sh) = SHARED.lock() {
@@ -451,6 +451,21 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 let lbl = sh.editing.config.volume_label();
                 sh.save_editing(host.config_dir());
                 state.message = Text::literal(format!("音量：{lbl}"));
+            }
+        },
+    ));
+    event.widgets.add_button(Button::new(
+        [lay.x0 + (q_w + q_gap) * 3.0, y5, q_w, row_h],
+        Text::literal(format!(
+            "提示：{}",
+            if cfg.show_chat_tips { "开" } else { "关" }
+        )),
+        move |state, host| {
+            if let Ok(mut sh) = SHARED.lock() {
+                sh.editing.config.show_chat_tips = !sh.editing.config.show_chat_tips;
+                let on = sh.editing.config.show_chat_tips;
+                sh.save_editing(host.config_dir());
+                state.message = Text::literal(format!("提示：{}", if on { "开" } else { "关" }));
             }
         },
     ));
@@ -479,8 +494,11 @@ pub fn init_screen(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
                 None => Err("内部状态锁定失败".to_owned()),
             };
             match result {
-                Ok(msg) => {
+                Ok(Some(msg)) => {
                     let _ = host.chat_line(Text::literal(msg));
+                    host.close_screen();
+                }
+                Ok(None) => {
                     host.close_screen();
                 }
                 Err(err) => {

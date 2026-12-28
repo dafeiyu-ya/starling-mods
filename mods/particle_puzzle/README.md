@@ -1,4 +1,4 @@
-# 粒子拼图投影仪 (`particle_puzzle` v0.6.2)
+# 粒子拼图投影仪 (`particle_puzzle` v0.6.3)
 
 一款为 **Starling（Android）** 与 **Sunrise（Rust Minecraft 26.3）** 打造的原生 3D 粒子拼图演出模组。
 

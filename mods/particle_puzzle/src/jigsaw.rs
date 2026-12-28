@@ -291,8 +291,8 @@ pub fn bake_puzzle(
     let rows = rows.max(1);
     let aspect = (src_w as f32 / src_h.max(1) as f32).clamp(0.35, 3.0);
 
-    // Choose crisp tile resolution while keeping atlas <= 1024 px per side for mobile GPU safety.
-    let tile_px = (1024 / u32::from(cols.max(rows))).clamp(96, 224);
+    // Choose crisp tile resolution while keeping atlas <= 768 px per side for ultra-fast baking & upload.
+    let tile_px = (768 / u32::from(cols.max(rows))).clamp(96, 192);
     let atlas_w = tile_px * u32::from(cols);
     let atlas_h = tile_px * u32::from(rows);
     let mut atlas_rgba = vec![0u8; (atlas_w * atlas_h * 4) as usize];
