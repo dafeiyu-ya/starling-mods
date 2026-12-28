@@ -1,7 +1,7 @@
 id = "particle_puzzle"
 name = "粒子拼图投影仪 (Particle Puzzle)"
-version = "0.6.3"
-description = "3D 粒子拼图投影仪：后台异步切图烘焙彻底消除切图与触发卡顿、聊天提示可一键关闭（默认静默清爽观演）、3D 深度排序360°无穿帮、流式 OGG 音乐循环、星辰指挥棒远程遥控与光影防过曝。"
+version = "0.7.0"
+description = "3D 粒子拼图投影仪：成画升级为 3D 微弧环幕水晶立体厚板画卷（含实体四边厚度侧壁与 360° 玻璃背板）、移除成画扫光、设置面板异步缩略图零卡顿、后台异步烘焙与默认静默观演、星辰指挥棒远程遥控与光影防过曝。"
 authors = ["dafeiyu-ya"]
 license = "PolyForm Shield 1.0.0"
 side = "both"

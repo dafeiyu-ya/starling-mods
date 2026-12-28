@@ -112,6 +112,8 @@ pub(crate) struct SharedState {
     pending_net: VecDeque<ShowSyncPacket>,
     pending_baked: Option<Result<BakedShowJob, String>>,
     bake_generation: u64,
+    pending_preview: Option<(u64, u32, u32, Vec<u8>, u32)>,
+    preview_generation: u64,
     pub pending_reopen: bool,
     texture_revision: u64,
     show_seed_counter: u64,
@@ -137,6 +139,8 @@ impl Default for SharedState {
             pending_net: VecDeque::new(),
             pending_baked: None,
             bake_generation: 0,
+            pending_preview: None,
+            preview_generation: 0,
             pending_reopen: false,
             texture_revision: 0,
             show_seed_counter: 0,
@@ -577,27 +581,46 @@ fn trigger_show_local(
 }
 
 fn upload_preview_if_dirty_unlocked(host: &mut dyn ClientHost) {
-    let task = SHARED.lock().ok().and_then(|mut sh| {
+    // 1. Kick off background thumbnail decode when selection changed (zero UI hitch on large photos!)
+    let spawn_task = SHARED.lock().ok().and_then(|mut sh| {
         if !sh.editing.preview_dirty {
             return None;
         }
         sh.editing.preview_dirty = false;
+        sh.preview_generation = sh.preview_generation.wrapping_add(1).max(1);
+        let rev = sh.preview_generation;
         let dir = host.config_dir().to_path_buf();
         let path = config::resolve_image_path(&dir, &sh.editing.config.image_name);
-        Some(path)
+        Some((rev, path))
     });
-    let Some(path) = task else {
-        return;
-    };
-    let (w, h, rgba) = jigsaw::bake_preview_thumbnail(path.as_deref());
-    let theme_rgb = jigsaw::extract_theme_rgb(&rgba);
-    let ok = renderer::upload_dynamic_unlocked(host, renderer::PREVIEW_TEX_ID, w, h, &rgba);
-    if let Ok(mut sh) = SHARED.lock() {
-        sh.editing.preview_ready = ok;
-        if sh.editing.config.theme_rgb != theme_rgb {
-            sh.editing.config.theme_rgb = theme_rgb;
-            if !sh.editing.dimension.is_empty() {
-                sh.save_editing(host.config_dir());
+    if let Some((rev, path)) = spawn_task {
+        std::thread::spawn(move || {
+            let (w, h, rgba) = jigsaw::bake_preview_thumbnail(path.as_deref());
+            let theme_rgb = jigsaw::extract_theme_rgb(&rgba);
+            if let Ok(mut sh) = SHARED.lock()
+                && sh.preview_generation == rev
+            {
+                sh.pending_preview = Some((rev, w, h, rgba, theme_rgb));
+            }
+        });
+    }
+
+    // 2. Upload finished background thumbnail onto the GPU cleanly outside the lock!
+    let ready = SHARED
+        .lock()
+        .ok()
+        .and_then(|mut sh| sh.pending_preview.take());
+    if let Some((rev, w, h, rgba, theme_rgb)) = ready {
+        let ok = renderer::upload_dynamic_unlocked(host, renderer::PREVIEW_TEX_ID, w, h, &rgba);
+        if let Ok(mut sh) = SHARED.lock()
+            && sh.preview_generation == rev
+        {
+            sh.editing.preview_ready = ok;
+            if sh.editing.config.theme_rgb != theme_rgb {
+                sh.editing.config.theme_rgb = theme_rgb;
+                if !sh.editing.dimension.is_empty() {
+                    sh.save_editing(host.config_dir());
+                }
             }
         }
     }

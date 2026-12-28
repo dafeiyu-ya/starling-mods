@@ -130,8 +130,14 @@ pub struct FullCanvasPose {
     pub center: [f64; 3],
     pub right_axis: [f32; 3],
     pub up_axis: [f32; 3],
+    pub normal_axis: [f32; 3],
     pub half_w: f32,
     pub half_h: f32,
+    /// Gentle concave IMAX-style 3D curve depth in blocks (morphs smoothly from 0 on completion).
+    pub curve_depth: f32,
+    /// Physical 3D extruded crystal slab thickness in blocks!
+    pub slab_thickness: f32,
+    pub theme_rgb: u32,
     pub alpha: f32,
 }
 
@@ -615,7 +621,8 @@ impl ActiveShow {
     }
 
     pub fn full_canvas_pose(&self) -> Option<FullCanvasPose> {
-        let mut alpha = self.seamless_blend();
+        let blend = self.seamless_blend();
+        let mut alpha = blend;
         if self.phase == ShowPhase::Dissolving {
             let fade = (1.0 - (self.elapsed - self.dissolve_start) / 0.45).clamp(0.0, 1.0);
             alpha = if self.seamless_finish && self.dissolve_start > self.completed_at {
@@ -628,7 +635,16 @@ impl ActiveShow {
             return None;
         }
         let breath = self.canvas_breath_offset();
-        let (r_ax, u_ax, _) = self.completed_sway_axes();
+        let (r_ax, u_ax, n_ax) = self.completed_sway_axes();
+        let total_w = self.cell_w * f32::from(self.puzzle.cols);
+        let max_curve = (total_w * 0.082).clamp(0.90, 1.90);
+        // Morph smoothly from flat (0) into the graceful 3D curved panorama arc as seams fuse!
+        let curve_factor = if self.phase == ShowPhase::Dissolving {
+            1.0
+        } else {
+            let since = (self.elapsed - self.completed_at).max(0.0);
+            ease_in_out_cubic(((since - 0.35) / 1.45).clamp(0.0, 1.0))
+        };
         Some(FullCanvasPose {
             center: [
                 self.canvas_center[0],
@@ -637,8 +653,12 @@ impl ActiveShow {
             ],
             right_axis: r_ax,
             up_axis: u_ax,
-            half_w: self.cell_w * f32::from(self.puzzle.cols) * 0.5,
+            normal_axis: n_ax,
+            half_w: total_w * 0.5,
             half_h: self.cell_h * f32::from(self.puzzle.rows) * 0.5,
+            curve_depth: max_curve * curve_factor,
+            slab_thickness: 0.26 + 0.12 * curve_factor,
+            theme_rgb: self.theme_rgb,
             alpha,
         })
     }
@@ -650,6 +670,7 @@ impl ActiveShow {
         self.phase = ShowPhase::Dissolving;
         self.dissolve_start = self.elapsed;
         let is_curtain = self.finale_style == FinaleStyle::FireworkCurtain;
+        let curved_meta = self.full_canvas_pose();
 
         let poses = self.piece_poses_raw(1.0);
         for pose in poses {
@@ -660,9 +681,26 @@ impl ActiveShow {
                 }
                 let sx = sample.local_x * self.cell_w;
                 let sy = -sample.local_y * self.cell_h;
-                let px = pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
-                let py = pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
-                let pz = pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
+                let mut px =
+                    pose.center[0] + f64::from(pose.right_axis[0] * sx + pose.up_axis[0] * sy);
+                let mut py =
+                    pose.center[1] + f64::from(pose.right_axis[1] * sx + pose.up_axis[1] * sy);
+                let mut pz =
+                    pose.center[2] + f64::from(pose.right_axis[2] * sx + pose.up_axis[2] * sy);
+                if let Some(fc) = curved_meta
+                    && fc.curve_depth > 0.02
+                {
+                    let dx = (px - fc.center[0]) as f32;
+                    let dy = (py - fc.center[1]) as f32;
+                    let dz = (pz - fc.center[2]) as f32;
+                    let proj_r =
+                        dx * fc.right_axis[0] + dy * fc.right_axis[1] + dz * fc.right_axis[2];
+                    let s = (proj_r / fc.half_w.max(0.1)).clamp(-1.0, 1.0);
+                    let z_off = -(s * s - 0.35) * fc.curve_depth;
+                    px += f64::from(fc.normal_axis[0] * z_off);
+                    py += f64::from(fc.normal_axis[1] * z_off);
+                    pz += f64::from(fc.normal_axis[2] * z_off);
+                }
 
                 if is_curtain {
                     let dx = (px - self.canvas_center[0]) as f32;
@@ -1485,49 +1523,6 @@ impl ActiveShow {
         out
     }
 
-    /// Silky diagonal pearl-gold light shimmer sweeping across the newly unified canvas right at completion!
-    pub fn completion_shimmer(&self) -> Option<([f64; 3], [f64; 3], f32)> {
-        if self.phase != ShowPhase::Completed {
-            return None;
-        }
-        let since = self.elapsed - self.completed_at;
-        if !(0.0..=1.35).contains(&since) {
-            return None;
-        }
-        let t = ease_in_out_cubic((since / 1.35).clamp(0.0, 1.0));
-        let alpha = (t * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-        let half_w = self.cell_w * f32::from(self.puzzle.cols) * 0.5;
-        let half_h = self.cell_h * f32::from(self.puzzle.rows) * 0.5;
-        let breath = self.canvas_breath_offset();
-        // Diagonal line sweeping from bottom-left (-1..1) across to top-right
-        let s = -1.2 + t * 2.4;
-        let x0 = ((s - 0.55).clamp(-1.0, 1.0)) * half_w;
-        let y0 = ((s + 0.55).clamp(-1.0, 1.0)) * half_h;
-        let x1 = ((s + 0.55).clamp(-1.0, 1.0)) * half_w;
-        let y1 = ((s - 0.55).clamp(-1.0, 1.0)) * half_h;
-        let pt = |lr: f32, lu: f32| -> [f64; 3] {
-            [
-                self.canvas_center[0]
-                    + f64::from(
-                        self.right_axis[0] * lr + self.up_axis[0] * lu
-                            - self.forward_axis[0] * 0.14,
-                    ),
-                self.canvas_center[1]
-                    + f64::from(
-                        self.right_axis[1] * lr + self.up_axis[1] * lu
-                            - self.forward_axis[1] * 0.14
-                            + breath,
-                    ),
-                self.canvas_center[2]
-                    + f64::from(
-                        self.right_axis[2] * lr + self.up_axis[2] * lu
-                            - self.forward_axis[2] * 0.14,
-                    ),
-            ]
-        };
-        Some((pt(x0, y0), pt(x1, y1), alpha))
-    }
-
     /// Active optical projection laser beams (Beam mode only; Firework mode uses rising rockets!).
     pub fn directed_beams(&self) -> Vec<DirectedBeam> {
         if self.phase == ShowPhase::Dissolving || self.launch_style == LaunchStyle::Firework {
@@ -1934,12 +1929,11 @@ fn compute_track_pose(
             (tr.stage_rot[1] + spin_end) * rem,
             tr.stage_rot[2] * rem,
         ];
-        (c, r, 1.0, 1.0, 0.12 * (1.0 - u), 0.24 * (1.0 - e * 0.5))
+        (c, r, 1.0, 1.0, 0.12 * (1.0 - u), 0.26)
     } else {
         let since = (elapsed - tr.t_fly_end).max(0.0);
         let snap_flash = (1.0 - since / 0.38).clamp(0.0, 1.0) * 0.42;
-        let retract = (1.0 - since / 0.55).clamp(0.0, 1.0) * 0.12;
-        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash, retract)
+        (target, [0.0, 0.0, 0.0], 1.0, 1.0, snap_flash, 0.26)
     };
 
     let (right_axis, up_axis, normal_axis) =

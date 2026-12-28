@@ -324,25 +324,28 @@ impl RenderState {
                 }
             }
 
-            // 1b. Seamless full artwork quad cross-fading in after all pieces lock together!
+            // 1b. Seamless 3D curved holographic crystal art slab (back plate + physical 3D side walls + curved front)!
             if let Some(full) = full_pose
                 && let Ok(full_id) = Identifier::parse(FULL_TEX_ID)
             {
                 self.full_vertex_bytes.clear();
-                push_full_quad_vertices(&mut self.full_vertex_bytes, cam, &full, art_gain);
-                let bindings = DrawBindings::default()
-                    .texture("PuzzleTex", TextureSource::DynamicTexture(&full_id));
-                if draw
-                    .draw_vertices(
-                        pipeline,
-                        &[&self.full_vertex_bytes],
-                        None,
-                        MeshDraw::vertices(0..4),
-                        &bindings,
-                    )
-                    .is_ok()
-                {
-                    drew_textured = true;
+                push_full_curved_slab_vertices(&mut self.full_vertex_bytes, cam, &full, art_gain);
+                let full_verts = (self.full_vertex_bytes.len() / 24) as u32;
+                if full_verts >= 4 {
+                    let bindings = DrawBindings::default()
+                        .texture("PuzzleTex", TextureSource::DynamicTexture(&full_id));
+                    if draw
+                        .draw_vertices(
+                            pipeline,
+                            &[&self.full_vertex_bytes],
+                            None,
+                            MeshDraw::vertices(0..full_verts),
+                            &bindings,
+                        )
+                        .is_ok()
+                    {
+                        drew_textured = true;
+                    }
                 }
             }
         }
@@ -415,21 +418,6 @@ impl RenderState {
                         sz,
                         UV_STAR,
                         (a8 << 24) | (argb & 0x00FF_FFFF),
-                    );
-                }
-            }
-            if let Some((p0, p1, shimmer_a)) = show.completion_shimmer() {
-                let a8 = scale_a((shimmer_a * 175.0).round() as u32);
-                if a8 > 8 {
-                    push_gl_ribbon(
-                        &mut self.additive_particle_bytes,
-                        cam,
-                        cam_right,
-                        p0,
-                        p1,
-                        0.48,
-                        UV_STREAK,
-                        (a8 << 24) | 0xFF_F8DC,
                     );
                 }
             }
@@ -945,59 +933,150 @@ fn velocity_tail(
     ]
 }
 
-fn push_full_quad_vertices(buf: &mut Vec<u8>, cam: [f64; 3], pose: &FullCanvasPose, rgb_gain: u8) {
-    let rx = f64::from(pose.right_axis[0] * pose.half_w);
-    let ry = f64::from(pose.right_axis[1] * pose.half_w);
-    let rz = f64::from(pose.right_axis[2] * pose.half_w);
-    let ux = f64::from(pose.up_axis[0] * pose.half_h);
-    let uy = f64::from(pose.up_axis[1] * pose.half_h);
-    let uz = f64::from(pose.up_axis[2] * pose.half_h);
-
+/// Build a genuine 3D curved holographic crystal art slab (`CURVE_SEGS` smooth IMAX-style strips):
+/// 1) Translucent twilight-crystal curved back plate (always placed on the side farther from camera),
+/// 2) Physical 3D curved top, bottom, left, and right side-edge thickness walls tinted with subtle
+///    pearl-gold / theme crystal sheen,
+/// 3) Crisp curved front artwork face!
+fn push_full_curved_slab_vertices(
+    buf: &mut Vec<u8>,
+    cam: [f64; 3],
+    pose: &FullCanvasPose,
+    rgb_gain: u8,
+) {
+    const CURVE_SEGS: usize = 16;
     let cx = pose.center[0] - cam[0];
     let cy = pose.center[1] - cam[1];
     let cz = pose.center[2] - cam[2];
 
-    let color = [
-        rgb_gain,
-        rgb_gain,
-        rgb_gain,
-        (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    let dot_cam = (-cx as f32) * pose.normal_axis[0]
+        + (-cy as f32) * pose.normal_axis[1]
+        + (-cz as f32) * pose.normal_axis[2];
+    let back_sign = if dot_cam >= 0.0 { -1.0_f32 } else { 1.0_f32 };
+    let bx_off = f64::from(pose.normal_axis[0] * pose.slab_thickness * back_sign);
+    let by_off = f64::from(pose.normal_axis[1] * pose.slab_thickness * back_sign);
+    let bz_off = f64::from(pose.normal_axis[2] * pose.slab_thickness * back_sign);
+
+    let sample_pt = |u: f32, y_sign: f32, inset: f32, back: bool| -> [f32; 3] {
+        let s = (u * 2.0 - 1.0) * (1.0 - inset);
+        let yr = y_sign * (1.0 - inset) * pose.half_h;
+        let xr = s * pose.half_w;
+        // Concave IMAX-style sky arc: edges curve gently toward viewer (`-normal_axis`)
+        let z_curve = -(s * s - 0.35) * pose.curve_depth;
+        let mut px = cx
+            + f64::from(
+                pose.right_axis[0] * xr + pose.up_axis[0] * yr + pose.normal_axis[0] * z_curve,
+            );
+        let mut py = cy
+            + f64::from(
+                pose.right_axis[1] * xr + pose.up_axis[1] * yr + pose.normal_axis[1] * z_curve,
+            );
+        let mut pz = cz
+            + f64::from(
+                pose.right_axis[2] * xr + pose.up_axis[2] * yr + pose.normal_axis[2] * z_curve,
+            );
+        if back {
+            px += bx_off;
+            py += by_off;
+            pz += bz_off;
+        }
+        [px as f32, py as f32, pz as f32]
+    };
+
+    let alpha_u8 = (pose.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if alpha_u8 < 4 {
+        return;
+    }
+
+    let tr = ((pose.theme_rgb >> 16) & 0xFF) as f32 / 255.0;
+    let tg = ((pose.theme_rgb >> 8) & 0xFF) as f32 / 255.0;
+    let tb = (pose.theme_rgb & 0xFF) as f32 / 255.0;
+
+    let back_color = [
+        ((f32::from(rgb_gain) * (0.38 + tr * 0.24)).round() as u8),
+        ((f32::from(rgb_gain) * (0.34 + tg * 0.24)).round() as u8),
+        ((f32::from(rgb_gain) * (0.48 + tb * 0.28)).round() as u8),
+        ((u16::from(alpha_u8) * 175) / 255) as u8,
     ];
-    let verts: [([f32; 3], [f32; 2]); 4] = [
-        (
-            [
-                (cx - rx + ux) as f32,
-                (cy - ry + uy) as f32,
-                (cz - rz + uz) as f32,
-            ],
-            [0.0, 0.0],
-        ),
-        (
-            [
-                (cx - rx - ux) as f32,
-                (cy - ry - uy) as f32,
-                (cz - rz - uz) as f32,
-            ],
-            [0.0, 1.0],
-        ),
-        (
-            [
-                (cx + rx - ux) as f32,
-                (cy + ry - uy) as f32,
-                (cz + rz - uz) as f32,
-            ],
-            [1.0, 1.0],
-        ),
-        (
-            [
-                (cx + rx + ux) as f32,
-                (cy + ry + uy) as f32,
-                (cz + rz + uz) as f32,
-            ],
-            [1.0, 0.0],
-        ),
+    let rim_color = [
+        ((f32::from(rgb_gain) * (0.72 + tr * 0.28))
+            .clamp(0.0, 255.0)
+            .round() as u8),
+        ((f32::from(rgb_gain) * (0.68 + tg * 0.28))
+            .clamp(0.0, 255.0)
+            .round() as u8),
+        ((f32::from(rgb_gain) * (0.78 + tb * 0.22))
+            .clamp(0.0, 255.0)
+            .round() as u8),
+        ((u16::from(alpha_u8) * 215) / 255) as u8,
     ];
-    push_quad_bytes(buf, verts, color);
+    let front_color = [rgb_gain, rgb_gain, rgb_gain, alpha_u8];
+
+    // 1. Curved translucent back crystal plate
+    for i in 0..CURVE_SEGS {
+        let u0 = i as f32 / CURVE_SEGS as f32;
+        let u1 = (i + 1) as f32 / CURVE_SEGS as f32;
+        let verts = [
+            (sample_pt(u0, 1.0, 0.0, true), [u0, 0.0]),
+            (sample_pt(u0, -1.0, 0.0, true), [u0, 1.0]),
+            (sample_pt(u1, -1.0, 0.0, true), [u1, 1.0]),
+            (sample_pt(u1, 1.0, 0.0, true), [u1, 0.0]),
+        ];
+        push_quad_bytes(buf, verts, back_color);
+    }
+
+    // 2. Physical 3D curved top/bottom/left/right crystal thickness walls (inset 2% inside feathered rim)
+    let rim_inset = 0.020_f32;
+    for i in 0..CURVE_SEGS {
+        let u0 = i as f32 / CURVE_SEGS as f32;
+        let u1 = (i + 1) as f32 / CURVE_SEGS as f32;
+        let su0 = 0.04 + u0 * 0.92;
+        let su1 = 0.04 + u1 * 0.92;
+        // Top beveled wall
+        let top_wall = [
+            (sample_pt(u0, 1.0, rim_inset, false), [su0, 0.04]),
+            (sample_pt(u0, 1.0, rim_inset, true), [su0, 0.06]),
+            (sample_pt(u1, 1.0, rim_inset, true), [su1, 0.06]),
+            (sample_pt(u1, 1.0, rim_inset, false), [su1, 0.04]),
+        ];
+        push_quad_bytes(buf, top_wall, rim_color);
+        // Bottom beveled wall
+        let bot_wall = [
+            (sample_pt(u0, -1.0, rim_inset, false), [su0, 0.96]),
+            (sample_pt(u0, -1.0, rim_inset, true), [su0, 0.94]),
+            (sample_pt(u1, -1.0, rim_inset, true), [su1, 0.94]),
+            (sample_pt(u1, -1.0, rim_inset, false), [su1, 0.96]),
+        ];
+        push_quad_bytes(buf, bot_wall, rim_color);
+    }
+    // Left & right vertical crystal thickness walls
+    let left_wall = [
+        (sample_pt(0.0, 1.0, rim_inset, false), [0.04, 0.04]),
+        (sample_pt(0.0, -1.0, rim_inset, false), [0.04, 0.96]),
+        (sample_pt(0.0, -1.0, rim_inset, true), [0.06, 0.96]),
+        (sample_pt(0.0, 1.0, rim_inset, true), [0.06, 0.04]),
+    ];
+    push_quad_bytes(buf, left_wall, rim_color);
+    let right_wall = [
+        (sample_pt(1.0, 1.0, rim_inset, false), [0.96, 0.04]),
+        (sample_pt(1.0, -1.0, rim_inset, false), [0.96, 0.96]),
+        (sample_pt(1.0, -1.0, rim_inset, true), [0.94, 0.96]),
+        (sample_pt(1.0, 1.0, rim_inset, true), [0.94, 0.04]),
+    ];
+    push_quad_bytes(buf, right_wall, rim_color);
+
+    // 3. Crisp 16-segment curved front artwork face!
+    for i in 0..CURVE_SEGS {
+        let u0 = i as f32 / CURVE_SEGS as f32;
+        let u1 = (i + 1) as f32 / CURVE_SEGS as f32;
+        let verts = [
+            (sample_pt(u0, 1.0, 0.0, false), [u0, 0.0]),
+            (sample_pt(u0, -1.0, 0.0, false), [u0, 1.0]),
+            (sample_pt(u1, -1.0, 0.0, false), [u1, 1.0]),
+            (sample_pt(u1, 1.0, 0.0, false), [u1, 0.0]),
+        ];
+        push_quad_bytes(buf, verts, front_color);
+    }
 }
 
 fn push_piece_quad_vertices(
