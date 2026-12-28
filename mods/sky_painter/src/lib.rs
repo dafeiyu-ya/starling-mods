@@ -275,7 +275,8 @@ pub(crate) fn load_blueprint_unlocked(host: &mut dyn ClientHost, name: &str) {
             return;
         }
     };
-    let placed_info = SHARED.lock().ok().map(|mut sh| {
+    let placed_info = SHARED.lock().ok().map(|mut guard| {
+        let sh = &mut *guard;
         let dim = sh.last_dimension.clone();
         let placed = sh.canvas.place_saved_artwork(
             &dim,
@@ -613,13 +614,10 @@ impl Hooks for SkyPainterMod {
         let holding = BRUSH_ITEM_KEY.get().copied().is_some_and(|brush_key| {
             host.camera_entity()
                 .and_then(|ent| host.living(ent))
-                .is_some_and(|living| {
-                    let mut is_brush = false;
-                    let _ = host.living_hand_item(living, Hand::Main, &mut |stack| {
-                        is_brush = stack.item() == brush_key;
-                    });
-                    is_brush
+                .and_then(|living| {
+                    living.with_hand_item(host, Hand::Main, |stack| stack.item() == brush_key)
                 })
+                .unwrap_or(false)
         });
         let Ok(mut guard) = SHARED.lock() else {
             return;
